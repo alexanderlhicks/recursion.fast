@@ -15,6 +15,7 @@ import json
 import math
 import os
 import platform
+import re
 import secrets
 import shutil
 import statistics
@@ -96,7 +97,13 @@ class Params:
         """The season file at `path`; with `check`, its `[stream]` shape validated (a ValueError
         naming the defect). `check=False` is for the aggregation alone, which names a malformed
         shape as the organiser's ERROR instead of failing."""
-        t = tomllib.load(open(path, "rb"))
+        with open(path, "rb") as f:
+            return Params.parse(f.read(), check=check)
+
+    @staticmethod
+    def parse(season, check=True):
+        """Read the parameters from the same season bytes used to compute the receipt's digest."""
+        t = tomllib.loads(season.decode("utf-8"))
         g = lambda sec, k: t[sec][k]  # noqa: E731 (a KeyError names the missing parameter)
         s = t["stream"]
         p = Params(
@@ -910,17 +917,11 @@ class Bench:
         service run's signatures, each pass all of them and nothing else: no `MISMATCH`
         (`mismatches = 0`) and `replays = timed_runs · signatures`. A replay refusal is a bit a timed
         pass could read (OK or MISMATCH at an index), so any is the entry's REJECT."""
-        st, want = rec.get("service_stats") or {}, self.p.timed_runs
-        if not all(isinstance(st.get(k), int) for k in ("signatures", "replays", "mismatches")):
-            raise Fail(f"the service reported no replay statistics ({sorted(st)})", stage="timed-pass")
-        if st["mismatches"]:
-            raise Fail(f"a SIGN in a timed pass differed from the service run's ({st['mismatches']} MISMATCH refusals"
-                       + (f"; {printable(rec['service_mismatches'][0], 300)}" if rec.get("service_mismatches") else "") + ")",
-                       stage="timed-pass")
-        if st["replays"] != want * st["signatures"]:
-            raise Fail(f"the timed passes made {st['replays']} signatures, not timed_runs · signatures = {want} · "
-                       f"{st['signatures']}: a timed pass must make exactly the service run's SIGN requests",
-                       stage="timed-pass")
+        problem = replay_problem(self.p, rec)
+        if problem:
+            if rec.get("service_mismatches"):
+                problem += f"; {printable(rec['service_mismatches'][0], 300)}"
+            raise Fail(problem, stage="timed-pass")
 
     def timed(self, svc, rec, data, stmts):
         """The timed passes (AGENTS.md §6): `timed_runs` passes of steps `1 … M`, each a fresh
@@ -1069,28 +1070,92 @@ class MalformedStream(ValueError):
 
 
 def _number(x):
-    return type(x) in (int, float) and math.isfinite(x) and x >= 0
+    try:
+        return type(x) in (int, float) and math.isfinite(x) and x >= 0
+    except OverflowError:
+        return False
+
+
+def replay_problem(p, stream):
+    """Validate the counters from the stopped service. Each pass cannot replay more than the
+    number of issued signatures without a mismatch, so the expected total also enforces each pass."""
+    stats = stream.get("service_stats")
+    if not isinstance(stats, dict) or not all(type(stats.get(k)) is int and stats[k] >= 0
+                                                for k in ("signatures", "replays", "mismatches")):
+        return "the service reported no replay statistics or invalid counters"
+    signatures, replays, mismatches = (stats[k] for k in ("signatures", "replays", "mismatches"))
+    if not 1 <= signatures <= 1 << 16:
+        return "the service's signature count is outside its one-time key budget"
+    if mismatches:
+        return f"a SIGN in a timed pass differed from the service run's ({mismatches} MISMATCH refusals)"
+    if replays != p.timed_runs * signatures:
+        return (f"the timed passes made {replays} signatures, not timed_runs · signatures = {p.timed_runs} · "
+                f"{signatures}: a timed pass must make exactly the service run's SIGN requests")
+    return None
+
+
+def check_canary_record(stream, steps):
+    statements = stream.get("statements")
+    if (not isinstance(statements, list) or len(statements) != len(steps)
+            or not all(isinstance(c, str) and re.fullmatch(r"[0-9a-f]{64}", c) for c in statements)):
+        raise MalformedStream("the canary statements are absent or invalid")
+    statements = [bytes.fromhex(c) for c in statements]
+    final = steps[-1]
+    if final.get("canaries_accepted") != [] or final.get("canary_error"):
+        raise MalformedStream("the final step did not record rejection of all its statement canaries")
+    early = steps[:-1][:2]
+    failed = []
+    for s in early:
+        error = s.get("canary_error")
+        if error is not None and (not isinstance(error, str) or not error or "canaries_accepted" in s):
+            raise MalformedStream(f"step {s['index']}: invalid failed canary evidence")
+        failed.append(error is not None)
+    if any(failed) and not all(failed):
+        raise MalformedStream("intermediate canary results disagree on whether their batch completed")
+    checked = [final] if any(failed) else [*early, final]
+    want = 0
+    for s in checked:
+        i = s["index"] - 1
+        names = [name for name, _ in canaries(statements[i], [("first-child", statements[i - 1] if i else None)])]
+        accepted = s.get("canaries_accepted")
+        if not isinstance(accepted, list) or any(name not in names for name in accepted):
+            raise MalformedStream(f"step {i + 1}: absent or invalid canary verdicts")
+        want += len(names)
+    count = stream.get("canaries")
+    if type(count) is not int or count != want:
+        raise MalformedStream(f"the stream must record {want} completed statement canaries")
 
 
 def check_record(p: Params, stream):
-    """The shape of a passed stream record, before its score is computed (the runner's and the
-    aggregation's; `MalformedStream` if not): a record with exactly the season's `M` steps, their
-    `index` 1 … M in order; every step's `pi_bytes` a non-negative integer; every step that records
-    a verifier time (`V_ns` or `V_runs_ns`) records `JUDGED_RUNS` finite, non-negative times in
-    `V_runs_ns` whose median is `V_ns`; and the final step, the run's own conditions: accepted (not
-    rejected when checked again, no failed check), timed, `|π_M| ≤ final_pi_cap`, `V_M ≤ v_cap`. So
-    a record that kept two of its sixteen steps, or a `V_ns` that is not its runs' median, is never
-    scored (review LR2 M3)."""
+    """Check the evidence for all universal caps and the final verdict before scoring a stream.
+    Failed intermediate checks can still qualify for `final`, and use their full file size."""
     steps = stream.get("steps") if isinstance(stream, dict) else None
     if not isinstance(steps, list) or not steps:
         raise MalformedStream("the passed run has no stream record or no steps")
-    if not all(isinstance(s, dict) for s in steps) or [s.get("index") for s in steps] != list(range(1, p.M + 1)):
+    if (len(steps) != p.M or not all(isinstance(s, dict) and type(s.get("index")) is int and s["index"] == i
+                                     for i, s in enumerate(steps, 1))):
         got = [s.get("index") if isinstance(s, dict) else None for s in steps][:20]
         raise MalformedStream(f"the steps' indices are {got}, not 1 … M = {p.M}")
+    if type(stream.get("timed_runs")) is not int or stream["timed_runs"] != p.timed_runs:
+        raise MalformedStream("the record's timed_runs does not match the season")
     for s in steps:
-        if type(s.get("pi_bytes")) is not int or s["pi_bytes"] < 0:
-            raise MalformedStream(f"step {s['index']}: pi_bytes = {str(s.get('pi_bytes'))[:40]} is not a size")
-        if "V_ns" in s or "V_runs_ns" in s:
+        i = s["index"]
+        if type(s.get("n")) is not int or s["n"] != p.n:
+            raise MalformedStream(f"step {i}: n does not match the season")
+        pi, raw = s.get("pi_bytes"), s.get("file_bytes")
+        if type(pi) is not int or not 0 <= pi <= p.pi_cap or type(raw) is not int or not pi <= raw <= p.file_cap:
+            raise MalformedStream(f"step {i}: effective or file size is missing or outside the universal caps")
+        accepted = s.get("accepted")
+        if type(accepted) is not bool and not (accepted is None and s.get("check_error")):
+            raise MalformedStream(f"step {i}: no verdict or failed check is recorded")
+        accepted_in_all = accepted is True and not (s.get("check_error") or s.get("recheck_rejected"))
+        if (s.get("signed_proof") is not accepted_in_all
+                or (accepted_in_all and raw < pi + 16 + signed.SIG_BYTES)
+                or (not accepted_in_all and raw != pi)):
+            raise MalformedStream(f"step {i}: file size, signed proof and check evidence disagree")
+        if not _number(s.get("P_service_s")):
+            raise MalformedStream(f"step {i}: invalid service-run time")
+        if not s.get("check_error") or "V_ns" in s or "V_runs_ns" in s:
             runs = s.get("V_runs_ns")
             if not (isinstance(runs, list) and len(runs) == JUDGED_RUNS and all(_number(x) for x in runs)
                     and _number(s.get("V_ns")) and statistics.median(runs) == s["V_ns"]):
@@ -1100,6 +1165,10 @@ def check_record(p: Params, stream):
     if not (f.get("accepted") is True and not f.get("recheck_rejected") and not f.get("check_error")
             and "V_ns" in f and f["pi_bytes"] <= p.final_pi_cap and f["V_ns"] <= p.v_cap_ms * 1e6):
         raise MalformedStream(f"the final step (step {p.M}) of a passed run is not accepted within final_pi_cap and v_cap")
+    check_canary_record(stream, steps)
+    problem = replay_problem(p, stream)
+    if problem:
+        raise MalformedStream(problem)
 
 
 def pass_totals(p: Params, steps):
@@ -1109,13 +1178,15 @@ def pass_totals(p: Params, steps):
     for s in steps:
         t = s.get("P_timed_s")
         if not (isinstance(t, list) and len(t) == p.timed_runs
-                and all(type(x) in (int, float) and math.isfinite(x) and x >= 0 for x in t)):
+                and all(_number(x) for x in t)):
             raise MalformedStream(f"step {s.get('index')}: P_timed_s = {str(t)[:80]} is not {p.timed_runs} times, "
                                   "one per timed pass")
     totals = [0.0] * p.timed_runs
     for s in steps:
         for t in range(p.timed_runs):
             totals[t] += s["P_timed_s"][t]
+    if not all(math.isfinite(x) for x in totals):
+        raise MalformedStream("the timed pass totals are not finite")
     return totals
 
 
@@ -1146,6 +1217,8 @@ def score(p: Params, stream):
     if not stream or not stream.get("steps"):
         return {}
     steps, cal = stream["steps"], stream.get("calibration") or {}
+    if not isinstance(cal, dict):
+        raise MalformedStream("the calibration record is not an object")
     totals = pass_totals(p, steps)
     t_star = median_pass(totals)
     P = totals[t_star - 1]
@@ -1167,4 +1240,6 @@ def score(p: Params, stream):
     for s in steps:
         s["P_s"] = s["P_timed_s"][t_star - 1]
         s["share_P"] = s["P_s"] / P if P else 0.0
+    if any(k in out and not _number(out[k]) for k in ("S", "S_every", "P_total_service_run_s")):
+        raise MalformedStream("the score or total service-run time is not finite")
     return out

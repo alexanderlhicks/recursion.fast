@@ -45,8 +45,8 @@ one job). The score (AGENTS.md §7: `P_total` the median of the timed passes' to
 the tracks the run is in (`final`, and `every` when its conditions hold) are recomputed here from the
 stream's per-step records with `rfh.bench.score`, the definition the runner used, before the verdict
 and comparability are set, after `rfh.bench.check_record` checked the record's shape; whatever score a
-part recorded is replaced, and a stream record it cannot be computed from is an organiser ERROR
-(`malformed`). Verdict: REJECT
+part recorded is replaced. Evidence that fails the certificate handoff or cannot support a passing
+stream's score is an organiser ERROR (`malformed`). Verdict: REJECT
 if the certificate was rejected or the part failed; ERROR if it had a harness error or the plan does
 not match; otherwise ACCEPT, or PROVISIONAL for a provisional certificate. A REJECT carries where it
 was rejected (`reject_stage`, `rfh.bench.REJECT_STAGES`): `certificate` for a rejected certificate,
@@ -115,8 +115,9 @@ def test_overrides(machine):
     return out
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from rfh.bench import (REJECT_STAGES, MalformedStream, Params, check_record, fingerprint,  # noqa: E402
+from rfh.bench import (REJECT_STAGES, Params, check_record, fingerprint,  # noqa: E402
                        fingerprint_problem, score)
+from rfh.evidence import check_binding, read_receipt  # noqa: E402
 
 
 def printable_text(text, limit=4000):
@@ -125,15 +126,15 @@ def printable_text(text, limit=4000):
     return "".join(c if 32 <= ord(c) < 127 or c == "\n" else "?" for c in text.replace("`", "'"))[-limit:]
 
 
-def load_season(path):
+def load_season(season):
     """(Params, None) for a well-formed season file, or (Params unchecked, the defect) when its
     `[stream]` shape is malformed; any other defect of the file raises as before."""
     try:
-        return Params.load(path), None
+        return Params.parse(season), None
     except ValueError as e:
         if "[stream]" not in str(e):
             raise
-        return Params.load(path, check=False), str(e)
+        return Params.parse(season, check=False), str(e)
 
 
 def main():
@@ -155,7 +156,8 @@ def main():
     ap.add_argument("parts", nargs="*")
     a = ap.parse_args()
     if a.check_machine:
-        p, defect = load_season(a.season)
+        with open(a.season, "rb") as f:
+            p, defect = load_season(f.read())
         if defect:
             print(f"the season file's [stream] shape is malformed ({defect})")
             return 0
@@ -169,14 +171,16 @@ def main():
     if a.organiser_error:
         if not (a.season and a.out):
             ap.error("--organiser-error needs --season and --out")
-        p, defect = load_season(a.season)
+        with open(a.season, "rb") as f:
+            season = f.read()
+        p, defect = load_season(season)
         kind, reason = a.organiser_error, a.reason
         if defect:
             kind = "lengths"
             if defect not in reason:          # the setup job's check already names it
                 reason = f"the season file's [stream] shape is malformed ({defect}); {reason}"
         res = {"schema": "recursion.fast/v6/result-1", "season": p.name,
-               "season_sha256": hashlib.sha256(open(a.season, "rb").read()).hexdigest(), "job": a.job,
+               "season_sha256": hashlib.sha256(season).hexdigest(), "job": a.job,
                "harness_commit": a.harness_commit, "verdict": "ERROR", "comparable": False, "truncated": False,
                "organiser_error": kind, "parts": [], "stream": None,
                "reasons": [f"organiser ERROR ({kind}): {reason}"[:600]]}
@@ -194,10 +198,13 @@ def main():
         return 0
     if not (a.plan and a.season and a.cert and a.out):
         ap.error("--plan, --season, --cert and --out are required")
-    p, defect = load_season(a.season)
-    season_sha = hashlib.sha256(open(a.season, "rb").read()).hexdigest()
-    res = combine(p, a.plan, season_sha, a.job, json.load(open(a.cert)), [json.load(open(f)) for f in sorted(a.parts)],
-                  shape_defect=defect, allow_test_overrides=a.allow_test_overrides)
+    with open(a.season, "rb") as f:
+        season = f.read()
+    p, defect = load_season(season)
+    season_sha = hashlib.sha256(season).hexdigest()
+    res = combine(p, a.plan, season_sha, a.job, read_receipt(a.cert), [read_receipt(f) for f in sorted(a.parts)],
+                  shape_defect=defect, allow_test_overrides=a.allow_test_overrides,
+                  expected_core=a.harness_commit, expected_entry=measured_entry(a, None))
     res["entry"] = measured_entry(a, res.get("entry"))
     json.dump(res, open(a.out, "w"), indent=1)
     print(f"VERDICT: {res['verdict']} ({len(res['parts'])} part(s), comparable {res['comparable']}, "
@@ -219,45 +226,87 @@ def measured_entry(a, entry):
     return out or None
 
 
-def combine(p, plan, season_sha, job, cert, parts, shape_defect=None, allow_test_overrides=False):
+def string_list(value):
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def malformed_metadata(cert, parts):
+    """Check the fields used before the independent verification of a passing receipt."""
+    errors = []
+    if not isinstance(cert, dict):
+        errors.append("the certificate receipt is not a JSON object")
+    elif not string_list(cert.get("reasons", [])):
+        errors.append("the certificate reasons are not a list of strings")
+    for i, r in enumerate(parts, 1):
+        if not isinstance(r, dict):
+            errors.append(f"part {i} is not a JSON object")
+            continue
+        for field in ("parts", "reasons"):
+            if not string_list(r.get(field, [])):
+                errors.append(f"part {i} {field} is not a list of strings")
+        for field in ("machine", "prover"):
+            if r.get(field) is not None and not isinstance(r[field], dict):
+                errors.append(f"part {i} {field} is not a JSON object")
+        m = r.get("machine")
+        if isinstance(m, dict) and m.get("fingerprint") is not None and not isinstance(m["fingerprint"], str):
+            errors.append(f"part {i} fingerprint is not a string")
+    return errors
+
+
+def combine(p, plan, season_sha, job, cert, parts, shape_defect=None, allow_test_overrides=False,
+            expected_core=None, expected_entry=None):
     """One entry's result from its certificate and its benchmark parts: the plan check, the verdict, the score.
     `shape_defect`: why the season file's `[stream]` shape is malformed, if it is. A part that ran
     under a test-only override (`test_overrides`) makes the verdict an organiser ERROR
     (`fingerprint`) unless `allow_test_overrides` (tests only), which records them instead."""
+    malformed = malformed_metadata(cert, parts)
+    cert = cert if isinstance(cert, dict) else {}
+    parts = [r if isinstance(r, dict) else {} for r in parts]
+    cert_reasons = cert.get("reasons", [])
     res = {"schema": "recursion.fast/v6/result-1", "season": p.name, "season_sha256": season_sha, "job": job,
            "certificate": {k: cert.get(k) for k in ("status", "reasons", "provisional_reasons", "kernels",
                                                      "second_kernel", "kernel_runs", "gate", "badge_sha256", "claim",
-                                                     "built_modules", "environment", "record_cache", "entry_build")},
-           "parts": [], "reasons": list(cert.get("reasons", []))}
+                                                     "built_modules", "environment", "record_cache", "entry_build",
+                                                     "season_sha256", "entry")},
+           "parts": [], "reasons": list(cert_reasons) if string_list(cert_reasons) else []}
+    res["reasons"] += [f"organiser ERROR: the benchmark evidence is malformed ({why})" for why in malformed]
     res["stream"] = None
     for r in parts:
         part_rec = {k: r.get(k) for k in ("parts", "machine", "harness", "prover", "calib", "calibration",
                                           "benchmark", "stage", "reasons", "started", "finished", "comparable",
-                                          "provisional")}
+                                          "provisional", "season_sha256", "entry")}
         if isinstance(part_rec.get("prover"), dict) and isinstance(part_rec["prover"].get("log"), str):
             # the build's output (gcc, as: `.error`/`.warning` text is the entry's): printable, capped (L3)
             part_rec["prover"] = dict(part_rec["prover"], log=printable_text(part_rec["prover"]["log"]))
         res["parts"].append(part_rec)
         res["stream"] = r.get("stream") or res["stream"]     # one run; the plan check rejects a second
-        res["reasons"] += r.get("reasons", [])
+        if string_list(r.get("reasons")):
+            res["reasons"] += r["reasons"]
     # exactly the planned parts, one result each, from one season and one harness commit
-    want = collections.Counter(ALL_PARTS if p == "all" else p for p in PLANS[plan])
-    got = collections.Counter(",".join(r.get("parts") or []) for r in parts)
+    want = collections.Counter(tuple((ALL_PARTS if part == "all" else part).split(",")) for part in PLANS[plan])
+    got = collections.Counter(tuple(r["parts"]) for r in parts if string_list(r.get("parts")))
     plan_errors = []
     if got != want:
         plan_errors.append(f"benchmark parts do not match the plan `{plan}`: missing {sorted((want - got).elements())}, "
                            f"unexpected {sorted((got - want).elements())}")
-    commits = {(r.get("harness") or {}).get("commit") for r in parts}
-    seasons = {r.get("season_sha256") for r in parts}
-    if len(commits) > 1 or len(seasons) > 1:
-        plan_errors.append(f"parts from different harness commits {sorted(map(str, commits))} or seasons")
-    res["plan"], res["harness_commit"] = plan, (commits.pop() if len(commits) == 1 else None)
+    commits = [r["harness"].get("commit") if isinstance(r.get("harness"), dict) else None for r in parts]
+    seasons = [r.get("season_sha256") for r in parts]
+    same_core = bool(commits) and all(commit == commits[0] for commit in commits)
+    if (commits and not same_core) or any(season != seasons[0] for season in seasons):
+        plan_errors.append(f"parts from different harness commits {sorted(set(map(str, commits)))} or seasons")
+    res["plan"] = plan
+    # The workflow's own commit remains the signer identity, including on an ERROR reporting a
+    # different measured commit. The part's claimed commit is retained under `parts`.
+    measured_core = commits[0] if same_core and isinstance(commits[0], str) else None
+    res["harness_commit"] = expected_core if expected_core is not None else measured_core
     res["reasons"] += plan_errors
-    m = next(((r.get("machine") or {}) for r in parts), {})
-    fps = {(r.get("machine") or {}).get("fingerprint") for r in parts}
+    machines = [r["machine"] if isinstance(r.get("machine"), dict) else {} for r in parts]
+    m = next(iter(machines), {})
+    fps = {m.get("fingerprint") if isinstance(m.get("fingerprint"), str) else None for m in machines}
     fp = fps.pop() if len(fps) == 1 else None
-    fp_why = fingerprint_problem(m.get("fingerprint_status"), fp, p.fingerprint) if parts else None
-    res["machine"] = {"fingerprint": fp, "expected": p.fingerprint, "matches": bool(parts) and fp_why is None,
+    fp_why = fingerprint_problem(m.get("fingerprint_status"), fp, p.fingerprint) if parts and not malformed else None
+    res["machine"] = {"fingerprint": fp, "expected": p.fingerprint,
+                      "matches": bool(parts) and not malformed and fp_why is None,
                       "host_kernel": m.get("host_kernel")}
     res["runner"] = {"name": m.get("runner_name"), "environment": m.get("runner_environment"),
                      "labels": m.get("runner_labels") or []}
@@ -271,7 +320,7 @@ def combine(p, plan, season_sha, job, cert, parts, shape_defect=None, allow_test
         verdict = "ERROR"                     # the certificate job itself failed (harness error)
     elif any(st == "fail" for st in status):
         verdict = "REJECT"                    # a part the entry failed decides, whatever is missing
-    elif "error" in status or plan_errors:
+    elif "error" in status or plan_errors or malformed:
         verdict = "ERROR"
     elif any(s != "pass" for s in status):
         verdict = "REJECT"
@@ -298,7 +347,7 @@ def combine(p, plan, season_sha, job, cert, parts, shape_defect=None, allow_test
     # the season's stream shape: a stream of another shape is not comparable with any evaluation
     got = res["stream"].get("shape") if isinstance(res["stream"], dict) else None
     cert_ok = cert.get("status") in ("ok", "provisional")
-    len_why = cert_ok and (shape_defect is not None or (res["stream"] is not None and got != p.shape()))
+    len_why = cert_ok and (shape_defect is not None or (isinstance(res["stream"], dict) and got != p.shape()))
     if len_why and shape_defect is not None:
         verdict = "ERROR"
         res["reasons"].append(f"organiser ERROR: the season file's [stream] shape is malformed ({shape_defect})")
@@ -309,14 +358,17 @@ def combine(p, plan, season_sha, job, cert, parts, shape_defect=None, allow_test
     # stream record, or one not of the season's shape (`check_record`: steps 1 … M, three judged times
     # whose median is V, the final step within its caps) or that it cannot be computed from, is the
     # runner's fault, an organiser ERROR
-    sc, malformed = None, False
+    sc = None
     if verdict in ("ACCEPT", "PROVISIONAL"):
         try:
+            for part in parts:
+                check_binding(cert, part, season_sha, expected_core, expected_entry)
             check_record(p, res["stream"])
             sc = score(p, res["stream"])
-        except MalformedStream as e:
-            verdict, malformed = "ERROR", True
-            res["reasons"].append(f"organiser ERROR: the stream's record is malformed ({e})")
+        except ValueError as e:
+            verdict = "ERROR"
+            malformed.append(str(e))
+            res["reasons"].append(f"organiser ERROR: the passing benchmark record is malformed ({e})")
     res["verdict"] = verdict
     if verdict == "REJECT":     # where it was rejected (`rfh.bench.REJECT_STAGES`): the certificate's first,
         # else the failed part's as its runner recorded it (None from a runner that recorded none)
@@ -327,10 +379,10 @@ def combine(p, plan, season_sha, job, cert, parts, shape_defect=None, allow_test
         kinds = [x.get("organiser_error") for x in [cert] + list(parts) if x.get("organiser_error") in ORGANISER_ERRORS]
         res["organiser_error"] = ("fingerprint" if fp_why else "lengths" if len_why else "malformed" if malformed
                                   else (kinds[0] if kinds else None))
-    truncated = bool((res["stream"] or {}).get("truncated"))
+    truncated = isinstance(res["stream"], dict) and bool(res["stream"].get("truncated"))
     res["truncated"] = truncated
     res["comparable"] = verdict == "ACCEPT" and not plan_errors and not truncated
-    res["prover_sha256"] = next(((r.get("prover") or {}).get("binary_sha256") for r in parts if r.get("prover")), None)
+    res["prover_sha256"] = next((r["prover"].get("binary_sha256") for r in parts if isinstance(r.get("prover"), dict)), None)
     res["entry"] = next((r.get("entry") for r in parts if r.get("entry")), None)
     if sc is not None:
         res["score"] = sc

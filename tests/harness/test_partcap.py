@@ -41,19 +41,15 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 
 def main():
     sys.path.insert(0, os.path.join(ROOT, "harness"))
+    from rfh.evidence import file_sha256
     from rfh.sandbox import memcap_method
     if memcap_method() == "prlimit":           # the test-only override (run-benchmark.py's organiser ERROR)
         os.environ["RF_ALLOW_PRLIMIT"] = "1"
     tmp = tempfile.mkdtemp(prefix="rf-partcap-", dir=os.environ.get("RF_TEST_TMP"))
     badge = os.path.join(tmp, "badge")
     os.makedirs(badge)
-    for f in sorted(x for x in os.listdir(os.path.join(HERE, "mock_badge")) if os.path.isfile(os.path.join(HERE, "mock_badge", x))):
-        shutil.copy(os.path.join(HERE, "mock_badge", f), badge)
-    shutil.copy(os.path.join(ROOT, "tests", "service", "wots_ref.py"), badge)
-    shutil.copy(os.path.join(ROOT, "harness", "rfh", "signed.py"), badge)
-    shutil.copy(os.path.join(ROOT, "tests", "service", "keccak_ref.c"), badge)
-    os.makedirs(os.path.join(badge, "rfh"))                # wots_ref's `from rfh import keccak`
-    shutil.copy(os.path.join(ROOT, "harness", "rfh", "keccak.py"), os.path.join(badge, "rfh"))
+    # The prover stalls during setup, before the benchmark can start the badge.
+    shutil.copy(os.path.join(HERE, "mock_badge", "verify"), badge)
     entry = os.path.join(tmp, "entry")
     os.makedirs(os.path.join(entry, "prover"))
     c = os.path.join(tmp, "p.c")
@@ -68,7 +64,10 @@ def main():
     a = SimpleNamespace(season=os.path.join(ROOT, "harness", "smoke.toml"), entry=entry, work=os.path.join(tmp, "work"),
                         out=out, parts=None, service=os.path.join(ROOT, "service", "target", "release", "rf-oracle"),
                         bench=os.path.join(ROOT, "service", "target", "release", "rf-bench"))
-    res = ev.bench_job(a, {"status": "ok", "badge_dir": badge})
+    core = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
+    cert = {"status": "ok", "badge_dir": badge, "badge_sha256": {"verify": file_sha256(os.path.join(badge, "verify"))},
+            "season_sha256": file_sha256(a.season), "environment": {"core_commit": core}, "entry": {}}
+    res = ev.bench_job(a, cert)
     why = " ".join(res.get("reasons", []))
     ok = (res.get("benchmark") == "fail" and res.get("verdict") == "REJECT" and "PART_S" in why and "prover setup" in why
           and res.get("reject_stage") == "prover")
@@ -146,7 +145,7 @@ def main():
         ev.subprocess.run = killed
         try:
             a2 = SimpleNamespace(**dict(vars(a), out=out2, season=os.path.join(ROOT, "harness", "season.toml")))
-            r2 = ev.bench_job(a2, {"status": "ok", "badge_dir": badge})
+            r2 = ev.bench_job(a2, cert)
         finally:
             ev.subprocess.run = real_run
         check((r2["verdict"], r2.get("reject_stage"), r2.get("organiser_error")) == want,

@@ -35,6 +35,8 @@ from types import SimpleNamespace
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "harness"))
+from rfh.evidence import file_sha256  # noqa: E402
+
 FAILS = []
 
 
@@ -47,13 +49,8 @@ def check(cond, what):
 def badge_dir(tmp):
     badge = os.path.join(tmp, "badge")
     os.makedirs(badge)
-    for f in sorted(x for x in os.listdir(os.path.join(HERE, "mock_badge")) if os.path.isfile(os.path.join(HERE, "mock_badge", x))):
-        shutil.copy(os.path.join(HERE, "mock_badge", f), badge)
-    shutil.copy(os.path.join(ROOT, "tests", "service", "wots_ref.py"), badge)
-    shutil.copy(os.path.join(ROOT, "harness", "rfh", "signed.py"), badge)
-    shutil.copy(os.path.join(ROOT, "tests", "service", "keccak_ref.c"), badge)
-    os.makedirs(os.path.join(badge, "rfh"))
-    shutil.copy(os.path.join(ROOT, "harness", "rfh", "keccak.py"), os.path.join(badge, "rfh"))
+    # Every prover in this test fails without producing an output to verify.
+    shutil.copy(os.path.join(HERE, "mock_badge", "verify"), badge)
     return badge
 
 
@@ -76,6 +73,12 @@ def evaluate():
     return ev
 
 
+def cert(season):
+    core = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
+    return {"status": "ok", "badge_dir": BADGE, "badge_sha256": {"verify": file_sha256(os.path.join(BADGE, "verify"))},
+            "season_sha256": file_sha256(season), "environment": {"core_commit": core}, "entry": {}}
+
+
 def bench(tmp, name, setup_c, season_path=None):
     """`bench_job` of a prover whose `setup` runs `setup_c` (C statements, in /setup); its result."""
     d = os.path.join(tmp, name)
@@ -89,7 +92,7 @@ def bench(tmp, name, setup_c, season_path=None):
                         work=os.path.join(d, "work"), out=os.path.join(d, "result.json"), parts=None,
                         service=os.path.join(ROOT, "service", "target", "release", "rf-oracle"),
                         bench=os.path.join(ROOT, "service", "target", "release", "rf-bench"))
-    return evaluate().bench_job(a, {"status": "ok", "badge_dir": BADGE})
+    return evaluate().bench_job(a, cert(a.season))
 
 
 def summary(res):
@@ -152,7 +155,7 @@ def main():
     ev.subprocess = SimpleNamespace(run=died, TimeoutExpired=subprocess.TimeoutExpired)
     a = SimpleNamespace(season=os.path.join(ROOT, "harness", "smoke.toml"), entry=tmp, work=os.path.join(tmp, "w-died"),
                         out=out, parts=None, service="x", bench="x")
-    res = ev.bench_job(a, {"status": "ok", "badge_dir": BADGE})
+    res = ev.bench_job(a, cert(a.season))
     check(res.get("verdict") == "ERROR" and res.get("benchmark") == "error" and "without completing" in summary(res),
           f"a runner that died after its checkpoint `stream` (benchmark: incomplete): {summary(res)}")
 

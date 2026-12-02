@@ -61,6 +61,7 @@ sys.path.insert(0, os.path.join(ROOT, "harness"))
 sys.path.insert(0, HERE)
 from rfh.checks import Badge  # noqa: E402
 from rfh.bench import fingerprint  # noqa: E402
+from rfh.evidence import file_sha256  # noqa: E402
 from rfh.sandbox import memcap_method  # noqa: E402
 from rfh.service import Client, Service  # noqa: E402
 from canaries import organiser_canaries  # noqa: E402
@@ -248,26 +249,29 @@ def main():
             """6. one evaluation, its part aggregated, with a machine fingerprint (AGENTS.md §6)."""
             smoke = os.path.join(ROOT, "harness", "smoke.toml")
             cj = os.path.join(tmp, "cert-single.json")
-            json.dump({"status": "ok", "reasons": [], "badge_dir": badge}, open(cj, "w"))
             fpf = os.path.join(tmp, "fingerprint.json")
             json.dump({"cpu_model": "smoke", "vm_shape": {"vcpus": 4, "memory": "16G"}, "frequency_policy": "smoke",
                        "image_id": "smoke", "host_kernel": "smoke-kernel", "microcode": "0x0"}, open(fpf, "w"))
             fp = fingerprint(fpf)["hash"]
+            seasons = {}
+            for name, want_fp in (("same", fp), ("other", "e" * 64)):
+                seasons[name] = os.path.join(tmp, f"smoke-{name}.toml")
+                open(seasons[name], "w").write(open(smoke).read().replace('fingerprint = "any"', f'fingerprint = "{want_fp}"'))
+            core = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
+            json.dump({"status": "ok", "reasons": [], "badge_dir": badge, "entry": {},
+                       "badge_sha256": {"verify": file_sha256(os.path.join(badge, "verify"))},
+                       "season_sha256": file_sha256(seasons["same"]), "environment": {"core_commit": core}}, open(cj, "w"))
             env = dict(os.environ, RF_MACHINE_FINGERPRINT=fpf, RUNNER_NAME="rf-bench-smoke",
                        RF_RUNNER_ENVIRONMENT="self-hosted", RF_RUNNER_LABELS="rf-bench")
             out = os.path.join(tmp, "single-part.json")
             evaluate("bench", "--entry", honest, "--cert", cj, "--work", os.path.join(tmp, "work-single"), "--out", out,
-                     "--season", smoke, env=env)
+                     "--season", seasons["same"], env=env)
             m = load(out).get("machine") or {}
             check(load(out).get("verdict") == "ACCEPT" and m.get("fingerprint") == fp and len(fp or "") == 64
                   and "cpu_model" not in m and "simd" not in m and "microcode" not in m and m.get("host_kernel") == "smoke-kernel"
                   and m.get("runner_labels") == ["rf-bench"] and "ksm_run" in m and "thp_shmem_enabled" in m,
                   f"one evaluation: {load(out).get('verdict')}, the fingerprint's hash {m.get('fingerprint')} and host kernel "
                   f"recorded (no microcode), no CPU model or flags, the runner {m.get('runner_name')} {m.get('runner_labels')}")
-            seasons = {}
-            for name, want_fp in (("same", fp), ("other", "e" * 64)):
-                seasons[name] = os.path.join(tmp, f"smoke-{name}.toml")
-                open(seasons[name], "w").write(open(smoke).read().replace('fingerprint = "any"', f'fingerprint = "{want_fp}"'))
             for name, verdict in (("same", "ACCEPT"), ("other", "ERROR")):
                 agg = os.path.join(tmp, f"single-{name}.json")
                 subprocess.run([sys.executable, "-I", os.path.join(ROOT, "harness", "aggregate.py"), "--plan", "single",
@@ -295,6 +299,7 @@ def main():
         results = {}
         try:
             evaluate("cert", "--entry", entry, "--org", a.org, "--work", os.path.join(tmp, "cert"), "--out", cert,
+                     "--season", os.path.join(ROOT, "harness", "smoke.toml"),
                      *(["--nanoda"] if a.nanoda else []))
         except Exception as e:  # noqa: BLE001 (every step reports and the smoke continues)
             print(f"evaluate cert crashed: {e!r}")
@@ -323,13 +328,11 @@ def main():
                 assert new != text
                 open(vc, "w").write(new)
                 out = os.path.join(tmp, "result-vcap.json")
-                evaluate("bench", "--entry", entry, "--cert", cert, "--work", os.path.join(tmp, "work-vcap"), "--out", out,
-                         "--season", vc, "--parts", "calibrate,stream")
-                rv = load(out)
+                rv = run_bench(entry, cj["badge_dir"], os.path.join(tmp, "work-vcap"), out, season=vc)
                 why = " ".join(rv.get("reasons", []))
-                check(rv.get("verdict") == "REJECT" and "above v_cap = 8 ms" in why and "the final output" in why
+                check(rv.get("benchmark") == "fail" and "above v_cap = 8 ms" in why and "the final output" in why
                       and rv.get("reject_stage") == "check",
-                      f"the honest toy under v_cap = 8 ms (below its final V): {rv.get('verdict')} at "
+                      f"the honest toy under v_cap = 8 ms (below its final V): {rv.get('benchmark')} at "
                       f"{rv.get('reject_stage')}: {why[:200]}")
             step("the season's verifier cap", vcap)
 
@@ -341,6 +344,10 @@ def main():
                 step("organiser canaries", organiser)
             for flag, e in broken_entries:
                 out = os.path.join(tmp, f"result-{flag}.json")
+                if flag == "BROKEN_OOM":  # this diagnostic intentionally changes the season's memory cap
+                    step(flag, lambda: results.update({flag: run_bench(
+                        e, cj["badge_dir"], os.path.join(tmp, f"work-{flag}"), out, season=season_of(flag))}))
+                    continue
                 step(flag, lambda e=e, flag=flag, out=out: evaluate(
                     "bench", "--entry", e, "--cert", cert, "--work", os.path.join(tmp, f"work-{flag}"), "--out", out,
                     "--season", season_of(flag), "--parts", "calibrate,stream"))
@@ -388,7 +395,9 @@ def main():
     # and with the part dropped it is ERROR, never ACCEPT
     cert_file = cert if not a.mock else os.path.join(tmp, "cert-mock.json")
     if a.mock:
-        json.dump({"status": "ok", "reasons": []}, open(cert_file, "w"))
+        json.dump({"status": "ok", "reasons": [], "entry": {}, "season_sha256": r.get("season_sha256"),
+                   "environment": {"core_commit": (r.get("harness") or {}).get("commit")},
+                   "badge_sha256": {"verify": file_sha256(os.path.join(badge, "verify"))}}, open(cert_file, "w"))
 
     def aggregate_check():
         agg = lambda files, out, flag=agg_test: (subprocess.run(  # noqa: E731

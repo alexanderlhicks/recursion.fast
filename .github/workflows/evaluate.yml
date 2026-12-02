@@ -344,7 +344,10 @@ jobs:
         id: cert
         env: { ORG_HIT: "${{ steps.org.outputs.cache-hit }}", KERNELS_HIT: "${{ steps.kernels.outputs.cache-hit }}",
                RECORD_KEY: "${{ steps.record.outputs.cache-matched-key }}", SEASON: "${{ inputs.season }}",
-               RECORD_MANIFEST: "${{ inputs.record_manifest_sha256 }}" }
+               RECORD_MANIFEST: "${{ inputs.record_manifest_sha256 }}",
+               RF_ENTRY_NAME: "${{ inputs.entry_repo }}:${{ inputs.entry_path }}",
+               RF_ENTRY_SHA: "${{ inputs.entry_sha }}", RF_ENTRY_TREE: "${{ steps.fetch.outputs.tree }}",
+               RF_ENTRY_REF: "${{ inputs.pr_ref }}" }
         run: core/harness/ci/certify.sh ${{ inputs.nanoda && '--nanoda' || '' }} --export-build "$RUNNER_TEMP/entry-build"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with: { name: certificate, path: cert-out/ }
@@ -394,15 +397,18 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with: { name: certificate, path: cert }
       - name: fetch the entry by SHA
+        id: fetch
         if: steps.svc.outputs.cache-hit == 'true'
         env: { REPO: "${{ inputs.entry_repo }}", SHA: "${{ inputs.entry_sha }}", P: "${{ inputs.entry_path }}", REF: "${{ inputs.pr_ref }}" }
         run: core/harness/ci/fetch-entry.sh "$REPO" "$SHA" "$P" "$REF" entry
       - name: benchmark (every step capped by the season; the part within 64 min, harness/evaluate.py PART_S)
-        # RF_ENTRY_NAME: the entry's identity for the provisional ranking (aggregate.py --rank);
+        # RF_ENTRY_*: the entry's identity, including this job's independently resolved tree;
         # RF_RUNNER_*: the runner as this job names it (AGENTS.md §8; RUNNER_NAME is the runner's
         # own)
         env: { PART: "${{ matrix.part }}", RF_HARNESS_COMMIT: "${{ needs.plan.outputs.core_sha }}", SVC_HIT: "${{ steps.svc.outputs.cache-hit }}",
                RF_ENTRY_NAME: "${{ inputs.entry_repo }}:${{ inputs.entry_path }}",
+               RF_ENTRY_SHA: "${{ inputs.entry_sha }}", RF_ENTRY_TREE: "${{ steps.fetch.outputs.tree }}",
+               RF_ENTRY_REF: "${{ inputs.pr_ref }}",
                RF_RUNNER_ENVIRONMENT: "${{ runner.environment }}", RF_RUNNER_LABELS: "rf-bench" }
         run: |
           out="result-${{ strategy.job-index }}.json"
@@ -418,13 +424,9 @@ jobs:
           EOF
             exit 0
           fi
-          chmod +x cert/badge/*
-          python3 -I - <<'EOF'
-          import json; c = json.load(open("cert/cert.json")); c["badge_dir"] = "cert/badge"; json.dump(c, open("cert/cert.json", "w"))
-          EOF
           args=(); [[ "$PART" == all ]] || args=(--parts "$PART")
           # a failed part is a result (REJECT); a part with no result JSON is a harness error
-          python3 -I core/harness/evaluate.py bench --entry entry --cert cert/cert.json --work "$RUNNER_TEMP/bench" \
+          python3 -I core/harness/evaluate.py bench --entry entry --cert cert/cert.json --badge-dir cert/badge --work "$RUNNER_TEMP/bench" \
             --season "core/${{ inputs.season }}" --out "$out" "${args[@]}" || true
           [[ -s "$out" ]] || { echo "evaluate.py bench wrote no result"; exit 1; }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
@@ -486,7 +488,7 @@ jobs:
               --harness-commit "$CORE_SHA" "${entry[@]}"
           else
             python3 -I core/harness/aggregate.py --plan "${{ needs.plan.outputs.name }}" --season "$SEASON" \
-              --cert cert/cert.json --out result.json --job "$job" "${entry[@]}" "${parts[@]}"
+              --cert cert/cert.json --out result.json --job "$job" --harness-commit "$CORE_SHA" "${entry[@]}" "${parts[@]}"
           fi
           echo "verdict=$(python3 -I -c 'import json; print(json.load(open("result.json"))["verdict"])')" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be  # v2

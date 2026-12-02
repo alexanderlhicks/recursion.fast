@@ -33,58 +33,84 @@ kind the workflow passed) and `--plan`. A part that ran under a test-only overri
 ERROR named `fingerprint` whatever the entry did, unless the tests' `--allow-test-overrides`, which
 records the overrides in `test_overrides` (review LR5 L2).
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import tomllib
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 AGG = os.path.join(ROOT, "harness", "aggregate.py")
 SEASON = os.path.join(ROOT, "harness", "smoke.toml")
+sys.path.insert(0, os.path.join(ROOT, "harness"))
+from aggregate import combine  # noqa: E402
+from rfh.bench import Params  # noqa: E402
+from rfh.evidence import core_commit  # noqa: E402
+
 PLAN = json.loads(subprocess.run([sys.executable, "-I", AGG, "--print-matrix", "split"], capture_output=True,
                                  text=True, check=True).stdout)
 
 
 FP = "f" * 64
+BADGE = {"verify": "d" * 64}
+CORE = "a" * 40
+ENTRY = {"name": "o/subs:submissions/x", "sha": "a" * 40, "tree": "b" * 40, "pr_ref": "refs/pull/7/head"}
+SIGNED_OVERHEAD = 3 * 8 + (133 + 16) * 32  # proof length, trace count, signature index and digests
 _S = tomllib.load(open(SEASON, "rb"))["stream"]
 SHAPE = {"M": _S["M"], "n": _S["n"]}      # the smoke's shape
 N = SHAPE["n"]                            # n_i
 M = SHAPE["M"]                            # the smoke's 4 steps
 
 
-def part(parts, benchmark="pass", commit="a" * 40, truncated=False, P=1.0, fp=FP, c_P=1.0, fp_status=None,
-         shape=SHAPE, pi=(100, 100), accepted=(True, True)):
+def file_digest(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def part(parts, benchmark="pass", commit=CORE, truncated=False, P=1.0, fp=FP, c_P=1.0, fp_status=None,
+         shape=SHAPE, pi=(100, 100), accepted=(True, True), season=SEASON):
     """A part of M steps of P s each; `pi` and `accepted` are output 1's and the final output's (the steps
     between: |π| = 0, accepted); every output judged in three runs of 1 ms."""
     pis, acc = [pi[0]] + [0] * (M - 2) + [pi[1]], [accepted[0]] + [True] * (M - 2) + [accepted[1]]
     steps = [{"index": i, "n": N, "P_timed_s": [P] * 3, "P_service_s": 5.0, "V_runs_ns": [10 ** 6] * 3, "V_ns": 10 ** 6,
-              "pi_bytes": pis[i - 1], "accepted": acc[i - 1], "canaries_accepted": []} for i in range(1, M + 1)]
-    r = {"parts": parts.split(","), "benchmark": benchmark, "stage": "done", "reasons": [], "season_sha256": "s",
-         "harness": {"commit": commit}, "machine": {"fingerprint": fp, "fingerprint_status": fp_status or ("ok" if fp else "missing"),
+              "pi_bytes": size, "file_bytes": size + (SIGNED_OVERHEAD if ok else 0), "signed_proof": ok,
+              "accepted": ok, "canaries_accepted": []} for i, (size, ok) in enumerate(zip(pis, acc), 1)]
+    r = {"parts": parts.split(","), "benchmark": benchmark, "stage": "done", "reasons": [], "season_sha256": file_digest(season),
+         "harness": {"commit": commit, "badge_sha256": BADGE.copy()}, "entry": ENTRY.copy(),
+         "machine": {"fingerprint": fp, "fingerprint_status": fp_status or ("ok" if fp else "missing"),
                                                      "fingerprint_reason": None if fp else "RF_MACHINE_FINGERPRINT is not set",
                                                      "runner_name": "rf-bench-1",
                                                      "runner_environment": "self-hosted",
                                                      "runner_labels": ["rf-bench"]}, "prover": {"binary_sha256": "h"},
          "score": {"S": 999.0, "tracks": {"final": "S", "every": "S"}},
          "stream": {"steps": steps, "truncated": truncated, "shape": shape,
+                    "statements": [f"{i:064x}" for i in range(1, M + 1)], "canaries": 5,
+                    "timed_runs": 3, "service_stats": {"signatures": M, "replays": 3 * M, "mismatches": 0},
                     "calibration": {"c_P": c_P}}}
     return r
 
 
-def run(tmp, parts, cert_status="ok", plan="split", season=SEASON, flags=()):
+def run(tmp, parts, cert_status="ok", plan="split", season=SEASON, flags=(), cert_fields=None):
     files = []
     for k, r in enumerate(parts):
         f = os.path.join(tmp, f"p{len(os.listdir(tmp))}-{k}.json")
         json.dump(r, open(f, "w"))
         files.append(f)
     cert = os.path.join(tmp, f"cert-{len(os.listdir(tmp))}.json")
-    json.dump({"status": cert_status, "reasons": [] if cert_status != "reject" else ["x"]}, open(cert, "w"))
+    json.dump(cert_record(season, cert_status, cert_fields), open(cert, "w"))
     out = os.path.join(tmp, f"out-{len(os.listdir(tmp))}.json")
     subprocess.run([sys.executable, "-I", AGG, "--plan", plan, "--season", season, "--cert", cert, "--out", out, *flags,
                     *files], check=True, capture_output=True)
     return json.load(open(out))
+
+
+def cert_record(season=SEASON, status="ok", fields=None):
+    return {"status": status, "reasons": [] if status != "reject" else ["x"],
+            "season_sha256": file_digest(season), "environment": {"core_commit": CORE}, "entry": ENTRY,
+            "badge_sha256": BADGE, **(fields or {})}
 
 
 def main():
@@ -134,8 +160,18 @@ def main():
           f"... named `malformed`, no score: {r['reasons'][-1:]}")
     check(run(tmp, [bad], cert_status="reject"), "REJECT", "a rejected certificate stays REJECT whatever the stream's record")
     # the record's shape (review LR2 M3): a passed run is scored only from a record of the season's shape
-    import copy
+    config = Params.load(SEASON)
+    season_digest = file_digest(SEASON)
+    def combined(parts, cert_fields=None, **kwargs):
+        return combine(config, "split", season_digest, None, cert_record(fields=cert_fields), parts, **kwargs)
+
+    joined = dict(part("calibrate,stream"), parts=["calibrate,stream"])
+    r = combined([joined])
+    holds(r["verdict"] == "ERROR" and "score" not in r
+          and any("parts do not match the plan" in s for s in r["reasons"]),
+          "a single comma-containing part cannot satisfy the two-element plan")
     for what, edit in (("no stream record", lambda r: r.update(stream=None)),
+                       ("a non-object stream", lambda r: r.update(stream=[1])),
                        ("no steps", lambda r: r["stream"].update(steps=[])),
                        ("2 of its 4 steps kept", lambda r: r["stream"].update(steps=r["stream"]["steps"][:2])),
                        ("steps 1, 2, 4 (one dropped)", lambda r: r["stream"]["steps"].pop(2)),
@@ -150,13 +186,163 @@ def main():
                        ("a final output rejected when checked again", lambda r: r["stream"]["steps"][-1].update(recheck_rejected=True)),
                        ("a final V above v_cap", lambda r: r["stream"]["steps"][-1].update(V_runs_ns=[2e8] * 3, V_ns=2e8)),
                        ("a final |π| above final_pi_cap", lambda r: r["stream"]["steps"][-1].update(pi_bytes=(512 << 10) + 1)),
-                       ("a |π| that is not a size", lambda r: r["stream"]["steps"][1].update(pi_bytes=-1))):
-        bad = copy.deepcopy(part("calibrate,stream"))
+                       ("a |π| that is not a size", lambda r: r["stream"]["steps"][1].update(pi_bytes=-1)),
+                       ("an intermediate above pi_cap", lambda r: r["stream"]["steps"][0].update(
+                           pi_bytes=(1 << 20) + 1, file_bytes=(1 << 20) + 1 + SIGNED_OVERHEAD)),
+                       ("an unaccepted intermediate sized below its file size", lambda r: r["stream"]["steps"][0].update(
+                           accepted=False, signed_proof=False)),
+                       ("an accepted final canary", lambda r: r["stream"]["steps"][-1].update(canaries_accepted=["stmt-bit"])),
+                       ("no final canary evidence", lambda r: r["stream"]["steps"][-1].pop("canaries_accepted")),
+                       ("zero completed canaries", lambda r: r["stream"].update(canaries=0)),
+                       ("one fewer canary than required", lambda r: r["stream"].update(canaries=4)),
+                       ("missing canary statements", lambda r: r["stream"].pop("statements")),
+                       ("invalid failed canary evidence", lambda r: r["stream"]["steps"][0].update(canary_error="error")),
+                       ("a replay mismatch", lambda r: r["stream"]["service_stats"].update(mismatches=1)),
+                       ("a passing run with no signatures", lambda r: r["stream"]["service_stats"].update(signatures=0, replays=0)),
+                       ("a Boolean replay counter", lambda r: r["stream"]["service_stats"].update(mismatches=False)),
+                       ("a non-finite score", lambda r: r["stream"]["steps"][0].update(P_timed_s=[1e308] * 3)),
+                       ("a missing replay", lambda r: r["stream"]["service_stats"].update(replays=3 * M - 1)),
+                       ("no replay statistics", lambda r: r["stream"].pop("service_stats")),
+                       ("a non-object calibration record", lambda r: r["stream"].update(calibration=[1])),
+                       ("a benchmark badge mismatch", lambda r: r["harness"].update(badge_sha256={"verify": "b" * 64})),
+                       ("no benchmark badge digest", lambda r: r["harness"].pop("badge_sha256")),
+                       ("a benchmark season mismatch", lambda r: r.update(season_sha256="b" * 64)),
+                       ("no benchmark season digest", lambda r: r.pop("season_sha256")),
+                       ("a malformed benchmark season digest", lambda r: r.update(season_sha256=[])),
+                       ("a benchmark core mismatch", lambda r: r["harness"].update(commit="b" * 40)),
+                       ("a benchmark entry mismatch", lambda r: r["entry"].update(tree="c" * 40)),
+                       ("no benchmark entry tree", lambda r: r["entry"].pop("tree")),
+                       ("invalid plan parts", lambda r: r.update(parts=[1])),
+                       ("invalid reasons", lambda r: r.update(reasons={1: "error"})),
+                       ("invalid prover metadata", lambda r: r.update(prover=[1])),
+                       ("invalid machine metadata", lambda r: r.update(machine=[1])),
+                       ("invalid fingerprint", lambda r: r["machine"].update(fingerprint=[1]))):
+        bad = part("calibrate,stream")
         edit(bad)
-        r = run(tmp, [bad])
+        r = combined([bad])
         holds(r["verdict"] == "ERROR" and r["comparable"] is False and r.get("organiser_error") == "malformed"
               and "score" not in r and any("is malformed" in x for x in r["reasons"]),
               f"a passed run whose record has {what}: ERROR `malformed`, never scored: {r['reasons'][-1:]}")
+    for what, cert_fields in (("missing badge digest", {"badge_sha256": None}),
+                              ("wrong season", {"season_sha256": "f" * 64}),
+                              ("wrong entry tree", {"entry": dict(ENTRY, tree="f" * 40)}),
+                              ("invalid reasons", {"reasons": [1]})):
+        r = combined(full, cert_fields=cert_fields)
+        holds(r["verdict"] == "ERROR" and r.get("organiser_error") == "malformed" and "score" not in r,
+              f"a passing certificate with {what}: ERROR `malformed`, never scored")
+    for cert, parts in (([], full), (cert_record(), [[]])):
+        r = combine(config, "split", season_digest, None, cert, parts, expected_core=CORE)
+        holds(r["verdict"] == "ERROR" and r.get("organiser_error") == "malformed" and r["harness_commit"] == CORE,
+              "a non-object receipt is an organiser ERROR retaining the workflow's core")
+    invalid = os.path.join(tmp, "invalid-cert.json")
+    invalid_out = os.path.join(tmp, "invalid-cert-result.json")
+    passing = os.path.join(tmp, "valid-part-for-invalid-cert.json")
+    json.dump(full[0], open(passing, "w"))
+    cert_prefix = json.dumps(cert_record())[:-1]
+    for what, raw in (("incomplete JSON", "[{"),
+                      ("a nonstandard JSON constant", cert_prefix + ', "claim": {"extra": NaN}}'),
+                      ("an overflowing JSON number", cert_prefix + ', "claim": {"extra": 1e309}}')):
+        open(invalid, "w").write(raw)
+        subprocess.run([sys.executable, "-I", AGG, "--plan", "split", "--season", SEASON, "--cert", invalid,
+                        "--out", invalid_out, "--harness-commit", CORE, passing], check=True, capture_output=True)
+        r = json.load(open(invalid_out))
+        json.dumps(r, allow_nan=False)
+        holds(r["verdict"] == "ERROR" and r.get("organiser_error") == "malformed" and r["harness_commit"] == CORE
+              and "score" not in r, f"a certificate with {what} yields strict JSON and retains the workflow's core")
+    for what in ("failed early canary batch", "a statement equal to its first child"):
+        part_canary = part("calibrate,stream")
+        s = part_canary["stream"]
+        if what.startswith("failed"):
+            for st in s["steps"][:2]:
+                del st["canaries_accepted"]
+                st["canary_error"] = "badge did not answer"
+            s["canaries"] = 2
+        else:
+            s["statements"][-1] = s["statements"][-2]
+            s["canaries"] = 4
+        r = combined([part_canary])
+        holds(r["verdict"] == "ACCEPT" and (("every" in r["score"]["tracks"]) is (not what.startswith("failed"))),
+              f"a valid receipt with {what} retains the correct tracks")
+    r = run(tmp, full, flags=("--harness-commit", "b" * 40))
+    holds(r["verdict"] == "ERROR" and r.get("organiser_error") == "malformed" and r["harness_commit"] == "b" * 40
+          and r["parts"][0]["harness"]["commit"] == CORE,
+          "wrong measured core: ERROR attests from the expected core and preserves the measured core")
+    r = run(tmp, full, flags=("--entry-name", ENTRY["name"], "--entry-sha", ENTRY["sha"]))
+    holds(r["verdict"] == "ERROR" and r.get("organiser_error") == "malformed" and "score" not in r,
+          "a selected entry without a fetched tree: ERROR `malformed`, never scored")
+    # The actual benchmark must stop before building or executing any candidate code.
+    badge = os.path.join(tmp, "badge")
+    os.mkdir(badge)
+    verify = os.path.join(badge, "verify")
+    open(verify, "wb").write(b"organiser test bytes, never executed")
+    env = dict(os.environ, RF_ALLOW_PRLIMIT="1", RF_TEST_BADGE_HOST_ROOT="0")
+    for var in ("RF_HARNESS_COMMIT", "RF_ENTRY_NAME", "RF_ENTRY_SHA", "RF_ENTRY_TREE", "RF_ENTRY_REF", "GITHUB_ACTIONS"):
+        env.pop(var, None)
+    for i, (digest, reason) in enumerate(((None, "has no valid badge digest"),
+                                          ("b" * 64, "staged badge digest differs"),
+                                          (file_digest(verify), "contain only verify"),
+                                          (file_digest(verify), "has no badge directory"))):
+        if i == 2:
+            open(os.path.join(badge, "extra"), "w").close()
+        cert = os.path.join(tmp, f"badge-cert-{i}.json")
+        data = {"status": "ok", "badge_sha256": {"verify": digest}}
+        if i != 3:
+            data["badge_dir"] = badge
+        json.dump(data, open(cert, "w"))
+        out, work = (os.path.join(tmp, f"badge-{label}-{i}") for label in ("out", "work"))
+        exe = os.path.join(ROOT, "harness", "evaluate.py")
+        subprocess.run([sys.executable, "-I", exe, "bench", "--entry", tmp, "--cert", cert,
+                        "--season", SEASON, "--work", work, "--out", out], env=env, capture_output=True, timeout=20)
+        r = json.load(open(out))
+        holds(r["verdict"] == "ERROR" and r.get("organiser_error") == "malformed" and "prover" not in r
+              and any(reason in s for s in r["reasons"]), f"badge handoff stops the benchmark before prover build ({reason})")
+    os.unlink(os.path.join(badge, "extra"))
+    actual_core = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
+    wrong_pin = "0" * 40
+    archive = os.path.join(tmp, "source-archive")
+    os.mkdir(archive)
+    with patch.dict(os.environ, dict(env, RF_HARNESS_COMMIT=wrong_pin), clear=True):
+        holds(core_commit(archive) == wrong_pin and core_commit(ROOT) == actual_core,
+              "a local source archive uses its explicit pin and an actual Git checkout measures HEAD")
+        os.environ["RF_HARNESS_COMMIT"] = "bad-pin"
+        holds(core_commit(archive) is None, "a local source archive requires a full commit pin")
+        os.environ["RF_HARNESS_COMMIT"] = wrong_pin
+        for name, value in (("RF_ENTRY_SHA", ENTRY["sha"]), ("GITHUB_ACTIONS", "true")):
+            os.environ[name] = value
+            holds(core_commit(archive) is None and core_commit(ROOT) == actual_core,
+                  f"{name} requires a Git checkout; the explicit pin cannot substitute")
+            del os.environ[name]
+    workflow = dict(env, RF_HARNESS_COMMIT=actual_core, RF_ENTRY_NAME=ENTRY["name"], RF_ENTRY_SHA=ENTRY["sha"],
+                    RF_ENTRY_TREE=ENTRY["tree"], RF_ENTRY_REF=ENTRY["pr_ref"])
+    runner = os.path.join(ROOT, "harness", "run-benchmark.py")
+    for name, diagnostic_env in (("standalone", dict(env, GITHUB_ACTIONS="true")),
+                                 ("selected", dict(workflow, GITHUB_ACTIONS="true"))):
+        out, work = (os.path.join(tmp, f"diagnostic-{name}-{label}") for label in ("out", "work"))
+        subprocess.run([sys.executable, "-I", runner, "--entry", tmp, "--badge", badge, "--service", "unused",
+                        "--bench", "unused", "--season", SEASON, "--work", work, "--out", out],
+                       env=diagnostic_env, capture_output=True, timeout=20)
+        r = json.load(open(out))
+        holds(r["harness"]["commit"] == actual_core and
+              (r.get("reject_stage") == "prover" and r["prover"]["error"] == "no prover/*.s file" if name == "standalone"
+               else r.get("organiser_error") == "malformed" and "prover" not in r),
+              f"GitHub Actions {name} benchmark without a certificate has the right preflight behavior")
+    base = {"status": "ok", "badge_dir": badge, "badge_sha256": {"verify": file_digest(verify)},
+            "season_sha256": file_digest(SEASON), "environment": {"core_commit": actual_core}, "entry": ENTRY}
+    for i, (fields, reason, launch_env) in enumerate((
+            ({"environment": {"core_commit": "d" * 40}}, "expected harness commit", workflow),
+            ({"environment": {"core_commit": wrong_pin}}, "expected harness commit",
+             dict(workflow, RF_HARNESS_COMMIT=wrong_pin)),
+            ({"season_sha256": "f" * 64}, "expected season digest", workflow),
+            ({"entry": dict(ENTRY, tree="d" * 40)}, "entry.tree", workflow),
+            ({"season_sha256": "f" * 64, "entry": {}}, "expected season digest", env))):
+        cert = os.path.join(tmp, f"launch-cert-{i}.json")
+        json.dump(dict(base, **fields), open(cert, "w"))
+        out, work = (os.path.join(tmp, f"launch-{label}-{i}") for label in ("out", "work"))
+        subprocess.run([sys.executable, "-I", exe, "bench", "--entry", tmp, "--cert", cert,
+                        "--season", SEASON, "--work", work, "--out", out], env=launch_env, capture_output=True, timeout=20)
+        r = json.load(open(out))
+        holds(r["verdict"] == "ERROR" and r.get("organiser_error") == "malformed" and "prover" not in r
+              and any(reason in s for s in r["reasons"]), f"planned binding stops the benchmark before prover build ({reason})")
     unjudged = part("calibrate,stream", accepted=(False, True))
     for k in ("V_ns", "V_runs_ns"):
         unjudged["stream"]["steps"][0].pop(k)
@@ -210,7 +396,7 @@ def main():
     fixed = os.path.join(tmp, "fixed.toml")
     open(fixed, "w").write(open(SEASON).read().replace('fingerprint = "any"', f'fingerprint = "{FP}"'))
     A = "calibrate,stream"
-    r = run(tmp, [part(A)], season=fixed)
+    r = run(tmp, [part(A, season=fixed)], season=fixed)
     check(r, "ACCEPT", "the season's fingerprint: comparable")
     holds({k: r["machine"][k] for k in ("fingerprint", "expected", "matches")} == {"fingerprint": FP, "expected": FP, "matches": True},
           f"... recorded: {r['machine']}")
@@ -228,18 +414,18 @@ def main():
                         ("the prlimit fallback, unrecorded override", {"memcap": "prlimit"}),
                         ("RF_TEST_BADGE_HOST_ROOT=1", {"memcap": "systemd", "badge_host_root": True})):
         for bench in ("pass", "fail"):
-            prt = part(A, benchmark=bench)
+            prt = part(A, benchmark=bench, season=fixed)
             prt["machine"].update(extra)
             r = run(tmp, [prt], season=fixed)
             check(r, "ERROR", f"a part run under a test-only override ({what}, benchmark {bench}): the organiser's ERROR")
             holds(r.get("organiser_error") == "fingerprint" and "score" not in r
                   and any("test-only overrides" in x for x in r["reasons"]), f"... named fingerprint: {r['reasons'][-1:]}")
-        prt = part(A)
+        prt = part(A, season=fixed)
         prt["machine"].update(extra)
         r = run(tmp, [prt], season=fixed, flags=["--allow-test-overrides"])
         check(r, "ACCEPT", f"... with the tests' --allow-test-overrides ({what})")
         holds(bool(r.get("test_overrides")), f"... the overrides recorded: {r.get('test_overrides')}")
-    prt = part(A)
+    prt = part(A, season=fixed)
     prt["machine"]["memcap"] = "systemd"
     check(run(tmp, [prt], season=fixed), "ACCEPT", "a part under systemd scopes and no override: ACCEPT")
     # the named organiser errors (they never count against the author in the bot's fair order)

@@ -48,7 +48,6 @@ import glob
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import time
 import traceback
@@ -56,8 +55,10 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rfh.bench import (Bench, Fail, MalformedStream, Params, build_calib, build_scrub, check_record,  # noqa: E402
                        fingerprint_problem, fs_free, machine, printable, score)
+from rfh.evidence import (badge_digest, check_binding, core_commit, entry_identity, file_sha256,  # noqa: E402
+                          git_checkout_required)
 from rfh.prover import Run, build, tree_sha256  # noqa: E402
-from rfh.sandbox import memcap_method  # noqa: E402
+from rfh.sandbox import copy_file, copy_tree, memcap_method  # noqa: E402
 
 ALL_PARTS = ["calibrate", "stream"]
 
@@ -75,19 +76,34 @@ class Drift(Exception):
 
 def sha256(path):
     try:
-        return hashlib.sha256(open(path, "rb").read()).hexdigest()
+        return file_sha256(path)
     except OSError:
         return None
 
 
-def harness_commit():
-    if os.environ.get("RF_HARNESS_COMMIT"):
-        return os.environ["RF_HARNESS_COMMIT"]
+def verified_badge(source, work, expected, mock=False):
+    """Stage the executable recorded by the certificate job and verify the private copy."""
+    target = os.path.join(work, "verified-badge")
+    verify = os.path.join(target, "verify")
     try:
-        return subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, timeout=30).stdout.strip() or None
-    except OSError:
-        return None
+        if os.path.islink(source):
+            raise OSError("the badge directory is a symbolic link")
+        if mock:
+            copy_tree(source, target)
+            if os.path.islink(verify) or not os.path.isfile(verify):
+                raise OSError("verify is not a regular file")
+        else:
+            if set(os.listdir(source)) != {"verify"}:
+                raise OSError("the badge directory must contain only verify")
+            os.mkdir(target, 0o700)
+            copy_file(os.path.join(source, "verify"), verify, 0o555)
+        actual = file_sha256(verify)
+    except OSError as e:
+        raise Drift(f"organiser ERROR: could not stage the badge recorded by the certificate job ({e})",
+                    "malformed") from e
+    if actual != expected:
+        raise Drift("organiser ERROR: staged badge digest differs from the certificate", "malformed")
+    return target, actual
 
 
 def main():
@@ -96,8 +112,12 @@ def main():
         ap.add_argument(a, required=True)
     ap.add_argument("--parts", default=",".join(ALL_PARTS))
     ap.add_argument("--provisional", action="store_true")
+    ap.add_argument("--certificate-evidence", type=json.loads, default=argparse.SUPPRESS,
+                    help="benchmark bindings from the certificate job")
     a = ap.parse_args()
-    p = Params.load(a.season)
+    with open(a.season, "rb") as f:
+        season = f.read()
+    p = Params.parse(season)
     parts = a.parts.split(",")
     work = os.path.abspath(a.work)
     os.makedirs(work, exist_ok=False)
@@ -114,12 +134,12 @@ def main():
             except (OSError, ValueError):
                 pass
 
-    res = {"schema": "recursion.fast/v6/result-1", "season": p.name, "season_sha256": sha256(a.season),
+    res = {"schema": "recursion.fast/v6/result-1", "season": p.name, "season_sha256": hashlib.sha256(season).hexdigest(),
            "params": {k: v for k, v in vars(p).items()}, "parts": parts, "provisional": a.provisional,
            "comparable": not a.provisional, "machine": machine(),
-           "harness": {"commit": harness_commit(), "service_sha256": sha256(a.service),
-                       "bench_sha256": sha256(a.bench),
-                       "badge_sha256": {b: sha256(os.path.join(a.badge, b)) for b in ("verify",)}},
+           "harness": {"commit": core_commit(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                       "service_sha256": sha256(a.service),
+                       "bench_sha256": sha256(a.bench)},
            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "benchmark": "incomplete", "reasons": []}
     srcs = sorted(glob.glob(os.path.join(a.entry, "prover", "*.s")))
     h = hashlib.sha256()
@@ -127,7 +147,7 @@ def main():
         h.update(os.path.basename(f).encode() + b"\0" + hashlib.sha256(open(f, "rb").read()).digest())
     # the entry's identity for the provisional ranking (aggregate.py --rank): its name in the
     # submissions repository (the evaluation workflow sets RF_ENTRY_NAME), else its directory's name
-    res["entry"] = {"name": os.environ.get("RF_ENTRY_NAME") or os.path.basename(os.path.abspath(a.entry)),
+    res["entry"] = {"name": os.path.basename(os.path.abspath(a.entry)), **entry_identity(),
                     "prover_sources_sha256": h.hexdigest()}
 
     def save(stage):
@@ -168,6 +188,26 @@ def main():
                             "season's state", "fingerprint")
             m["badge_host_root"] = True
             log("badge sandbox: the host's /usr bound, allowed by RF_TEST_OVERRIDES=1 (tests only)")
+        if git_checkout_required() and res["harness"]["commit"] is None:
+            raise Drift("organiser ERROR: the benchmark requires a measured Git commit", "malformed")
+        if not a.badge:
+            raise Drift("organiser ERROR: the certificate has no badge directory", "malformed")
+        badge = os.path.abspath(a.badge)
+        cert = getattr(a, "certificate_evidence", None)
+        if not hasattr(a, "certificate_evidence"):   # standalone diagnostic run, with no certificate
+            actual = sha256(os.path.join(badge, "verify"))
+        else:
+            expected_badge = badge_digest(cert.get("badge_sha256")) if isinstance(cert, dict) else None
+            if expected_badge is None:
+                raise Drift("organiser ERROR: the certificate has no valid badge digest", "malformed")
+            badge, actual = verified_badge(badge, work, expected_badge, mock=m.get("badge_host_root", False))
+        res["harness"]["badge_sha256"] = {"verify": actual}
+        expected_core = os.environ.get("RF_HARNESS_COMMIT")
+        if hasattr(a, "certificate_evidence") or res["entry"].get("sha"):
+            try:
+                check_binding(cert or {}, res, res["season_sha256"], expected_core, entry_identity())
+            except ValueError as e:
+                raise Drift(f"organiser ERROR: the benchmark binding is malformed ({e})", "malformed") from e
         calib_bin, res["calib"] = build_calib(os.path.join(work, "calib"))
         scrub_bin, res["scrub"] = build_scrub(os.path.join(work, "tools"))
         save("prover build")
@@ -198,7 +238,7 @@ def main():
         res["setup"]["copy_bytes"], res["setup"]["copy_s"] = run.publish()
         if "stream" in parts and "calibrate" not in parts:
             raise RuntimeError("the stream needs the part `calibrate` in the same job (its samples are interleaved)")
-        bench = Bench(p, run, os.path.abspath(a.badge), os.path.abspath(a.service), os.path.abspath(a.bench), work,
+        bench = Bench(p, run, badge, os.path.abspath(a.service), os.path.abspath(a.bench), work,
                       calib_bin=calib_bin, log=log, scrub_bin=scrub_bin)
         if "calibrate" in parts:
             save("calibration")
