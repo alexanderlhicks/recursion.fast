@@ -271,6 +271,80 @@ def RFBadgeChecked.powE2Tail : Nat → Lvm.FE2 → Nat → Lvm.FE2 → Lvm.FE2
       RFBadgeChecked.powE2Tail k (Lvm.FE2.sq b) (e / 2) (if e % 2 = 1 then Lvm.FE2.mul acc b else acc)
 "#
 
+-- Recompile the hot well-founded loops so their native bodies carry the words in registers
+-- and Lean can specialize the calls on the supplied functions.
+private def goSumURecipe : String := r#"
+@[specialize] def RFBadgeChecked.goSumUTail (f : Nat → Lvm6.V.U6) (a b : Nat)
+    (l0 l1 lm h0 h1 hm : UInt64) : Lvm6.V.U6 :=
+  if a < b then
+    let u := f a
+    RFBadgeChecked.goSumUTail f (a + 1) b
+      (l0 ^^^ u.l0) (l1 ^^^ u.l1) (lm ^^^ u.lm) (h0 ^^^ u.h0) (h1 ^^^ u.h1) (hm ^^^ u.hm)
+  else ⟨l0, l1, lm, h0, h1, hm⟩
+termination_by b - a
+decreasing_by omega
+"#
+
+private def memGoRecipe : String := r#"
+@[specialize] def RFBadgeChecked.memGoTail (MV : Array Lvm.FE2) (MK : Array Nat) (fm : Nat → Lvm.FE2)
+    (mk : Array Nat) (e j : Nat) (re im : Lvm.FK) : Lvm.FE2 :=
+  if j < e then
+    let v := Lvm6.V.rd MV MK fm (mk.getD j 0)
+    RFBadgeChecked.memGoTail MV MK fm mk e (j + 1) (Lvm.FK.add re v.re) (Lvm.FK.add im v.im)
+  else ⟨re, im⟩
+termination_by e - j
+decreasing_by omega
+"#
+
+private def bkGoURecipe : String := r#"
+@[specialize] def RFBadgeChecked.bkGoUTail (b : Lvm6.V.FBk) (KV MV : Array Lvm.FE2) (KK MK : Array Nat)
+    (fk fm : Nat → Lvm.FE2) (g : Nat) (l0 l1 lm h0 h1 hm : UInt64) : Lvm6.V.U6 :=
+  if g < b.gk.size then
+    let sm := Lvm6.V.memGo MV MK fm b.mm (b.off.getD (g + 1) 0) (b.off.getD g 0) ⟨0⟩ ⟨0⟩
+    let u := Lvm6.V.m2U (Lvm6.V.rd KV KK fk (b.gk.getD g 0)) sm
+    RFBadgeChecked.bkGoUTail b KV MV KK MK fk fm (g + 1)
+      (l0 ^^^ u.l0) (l1 ^^^ u.l1) (lm ^^^ u.lm) (h0 ^^^ u.h0) (h1 ^^^ u.h1) (hm ^^^ u.hm)
+  else ⟨l0, l1, lm, h0, h1, hm⟩
+termination_by b.gk.size - g
+decreasing_by omega
+"#
+
+private def flushGoURecipe : String := r#"
+@[specialize] def RFBadgeChecked.flushGoUTail {α : Type} (es : Array α) (same : α → α → Bool)
+    (g : α → Lvm6.V.U6) (F : α → Lvm.FE2 → Lvm6.V.U6) (i : Nat) (r : α)
+    (a0 a1 am b0 b1 bm c0 c1 cm d0 d1 dm : UInt64) : Lvm6.V.U6 :=
+  if h : i < es.size then
+    let t := es[i]
+    let u := g t
+    if same r t then
+      RFBadgeChecked.flushGoUTail es same g F (i + 1) r (a0 ^^^ u.l0) (a1 ^^^ u.l1) (am ^^^ u.lm)
+        (b0 ^^^ u.h0) (b1 ^^^ u.h1) (bm ^^^ u.hm) c0 c1 cm d0 d1 dm
+    else
+      let w := F r (Lvm6.V.U6.mk a0 a1 am b0 b1 bm).fin
+      RFBadgeChecked.flushGoUTail es same g F (i + 1) t u.l0 u.l1 u.lm u.h0 u.h1 u.hm
+        (c0 ^^^ w.l0) (c1 ^^^ w.l1) (cm ^^^ w.lm) (d0 ^^^ w.h0) (d1 ^^^ w.h1) (dm ^^^ w.hm)
+  else (Lvm6.V.U6.mk c0 c1 cm d0 d1 dm).add (F r (Lvm6.V.U6.mk a0 a1 am b0 b1 bm).fin)
+termination_by es.size - i
+decreasing_by all_goals omega
+"#
+
+private def findGoRecipe : String := r#"
+def RFBadgeChecked.findGoTail (ka : Array (Lvm.FE2 × Nat)) (pos : Array Nat) (k : Nat) : Nat → Nat → Option Nat
+  | _, 0 => none
+  | p, n + 1 =>
+    let i := pos.getD p 0
+    if decide (i < ka.size) && (ka.getD i (⟨⟨0⟩, ⟨0⟩⟩, 0)).2 == k then some i
+    else RFBadgeChecked.findGoTail ka pos k (p + 1) n
+"#
+
+private def kSumStRecipe : String := r#"
+def RFBadgeChecked.kSumStTail (T : Array Lvm.FE2) (s d : Nat) : Nat → UInt64 → UInt64 → Lvm.FE2
+  | 0, r, i => ⟨⟨r⟩, ⟨i⟩⟩
+  | c + 1, r, i =>
+    let v := T.getD (s + d * c) ⟨⟨0⟩, ⟨0⟩⟩
+    RFBadgeChecked.kSumStTail T s d c (r ^^^ v.re.val) (i ^^^ v.im.val)
+"#
+
 private def orderedDefs (order : Array Name) (names : NameSet)
     (loops : Array (Name × DefinitionVal)) : Array Name :=
   let replacements := loops.foldl (fun (table : Std.HashMap Name Name) (original, info) =>
@@ -281,23 +355,27 @@ private def orderedDefs (order : Array Name) (names : NameSet)
       if names.contains target then defs.push target else defs
     else defs) (#[] : Array Name)
 
-private def compileBatches (defs : Array Name) : CoreM Unit := do
+private def compileInOrder (defs : Array Name) : CoreM Unit := do
   IO.println s!"Compiling {defs.size} definitions"
-  -- Export order places dependencies first. Keep each compiler pass over a bounded group.
-  for start in [0:defs.size:128] do
-    let batch := defs.extract start (start + 128)
-    let clock ← IO.monoMsNow
-    Compiler.compile batch
-    IO.println s!"Compiled {start + batch.size} of {defs.size} definitions in {((← IO.monoMsNow) - clock)} ms for this batch"
+  -- Export order puts dependencies first, so specialization can use already compiled callees.
+  for name in defs do
+    Compiler.compile #[name]
 
 private def halfLeafLoops (runtime : Std.HashMap Name ConstantInfo) (order : Array Name) :
     CoreM (Array (Name × DefinitionVal) × NameSet) := do
+  -- Only this organizer profile adds optimization hints to replayed definitions.
+  for name in #[`Lvm.Loop.Build.BM.bind, `Lvm6.BF.St.push, `Lvm6.BF.FM.bind, `Lvm6.V.rd,
+      `Lvm6.V.bmul64, `Lvm6.V.rev64, `Lvm6.V.m2B, `Lvm6.V.m2U, `Lvm6.V.U6.fin, `Lvm6.V.sumU] do
+    if runtime.contains name then
+      setEnv (← ofExcept (Compiler.setInlineAttribute (← getEnv) name .inline))
   Meta.MetaM.run' do
     approvePreludeLoop runtime `Lvm6.LayData.ofHexGo ``RFTailLoop.decodeHex `RFBadgeChecked.decodeHex_eq
     approvePreludeLoop runtime `Lvm6.V.hexGo ``RFTailLoop.decodePhiHex `RFBadgeChecked.decodePhiHex_eq
     approvePreludeLoop runtime `Lvm6.V.phbGo ``RFTailLoop.decodePhiTokens `RFBadgeChecked.decodePhiTokens_eq
     approvePreludeLoop runtime `Lvm6.V.foldRange ``RFTailLoop.foldRange `RFBadgeChecked.foldRange_eq
     approvePreludeLoop runtime `Lvm.Typed.K.FL.bsRec ``RFTailLoop.findOwner `RFBadgeChecked.findOwner_eq
+    approvePreludeLoop runtime `Lvm6.V.findGoK ``RFTailLoop.findKey `RFBadgeChecked.findKey_eq
+    approvePreludeLoop runtime `Lvm6.V.lowerB ``RFTailLoop.lowerBound `RFBadgeChecked.lowerBound_eq
     let loops := #[(`Lvm6.Node.Mb.rdGo, `RFBadgeChecked.rdGoTail, `RFBadgeChecked.rdGoTail_eq),
       (`Lvm6.Node.Mb.capGo, `RFBadgeChecked.capGoTail, `RFBadgeChecked.capGoTail_eq),
       (`Lvm6.Gsp.cntGo, `RFBadgeChecked.cntGoTail, `RFBadgeChecked.cntGoTail_eq),
@@ -313,6 +391,17 @@ private def halfLeafLoops (runtime : Std.HashMap Name ConstantInfo) (order : Arr
         [`Lvm.FK.sq, `Lvm.FK.mul]),
       (`Lvm.FE2.powGo, `RFBadgeChecked.powE2Tail, `RFBadgeChecked.powE2Tail_eq, powE2Recipe,
         [`Lvm.FE2.sq, `Lvm.FE2.mul]),
+      (`Lvm6.V.goSumU, `RFBadgeChecked.goSumUTail, `RFBadgeChecked.goSumUTail_eq, goSumURecipe,
+        [`Lvm6.V.U6.l0, `Lvm6.V.U6.l1, `Lvm6.V.U6.lm, `Lvm6.V.U6.h0, `Lvm6.V.U6.h1, `Lvm6.V.U6.hm]),
+      (`Lvm6.V.memGo, `RFBadgeChecked.memGoTail, `RFBadgeChecked.memGoTail_eq, memGoRecipe,
+        [`Lvm6.V.rd, `Lvm.FK.add, `Lvm.FE2.re, `Lvm.FE2.im]),
+      (`Lvm6.V.bkGoU, `RFBadgeChecked.bkGoUTail, `RFBadgeChecked.bkGoUTail_eq, bkGoURecipe,
+        [`Lvm6.V.memGo, `Lvm6.V.rd, `Lvm6.V.m2U, `Lvm6.V.FBk.gk, `Lvm6.V.FBk.mm, `Lvm6.V.FBk.off]),
+      (`Lvm6.V.flushGoU, `RFBadgeChecked.flushGoUTail, `RFBadgeChecked.flushGoUTail_eq, flushGoURecipe,
+        [`Lvm6.V.U6.add, `Lvm6.V.U6.fin]),
+      (`Lvm6.V.findGo, `RFBadgeChecked.findGoTail, `RFBadgeChecked.findGoTail_eq, findGoRecipe, []),
+      (`Lvm6.V.kSumSt, `RFBadgeChecked.kSumStTail, `RFBadgeChecked.kSumStTail_eq, kSumStRecipe,
+        [`Lvm.FE2.re, `Lvm.FE2.im, `Lvm.FK.val]),
       (`Lvm6.Gsp.tplOkH, `RFBadgeChecked.tplOkTail, `RFBadgeChecked.tplOkTail_eq, tplOkRecipe,
         [`Lvm.Typed.Row.isCon, `Lvm.Loop.Row.writes, `Lvm6.Gsp.conOk, `Lvm6.Gsp.srcOkH]),
       (`Lvm6.V.stepK, `RFBadgeChecked.stepKOwned, `RFBadgeChecked.stepKOwned_eq, stepKRecipe,
@@ -330,7 +419,7 @@ private def halfLeafLoops (runtime : Std.HashMap Name ConstantInfo) (order : Arr
       -- Source elaboration compiles the recipe immediately and needs these native signatures.
       let deps ← runtimeDefs runtime roots
       let pending := (orderedDefs order deps replacements).filter fun name => !precompiled.contains name
-      compileBatches pending
+      compileInOrder pending
       let replacement ← RFTailLowering.registerRecipe recipe original target law
       IO.println s!"Kernel checked the replacement for {original}"
       precompiled := pending.foldl (·.insert ·) (precompiled.insert replacement.name)
@@ -383,7 +472,7 @@ private def compile (exported : Export.ExportedEnv) (trusted : Environment) (hal
   let runtime := loops.foldl (fun defs (_, info) => defs.insert info.name (.defnInfo info)) runtime
   let names ← runtimeDefs runtime [entry.name]
   let defs := (orderedDefs exported.constOrder names loops).filter fun name => !precompiled.contains name
-  compileBatches (defs.push entry.name)
+  compileInOrder (defs.push entry.name)
   let (reachable, _) ← Compiler.LCNF.collectUsedDecls #[`main]
   IO.println s!"Emitting {reachable.size} reachable declarations of {(← Compiler.LCNF.getLocalImpureDecls).size}"
   Compiler.LCNF.emitCForDecls badgeModule (reachable.map (·.name))

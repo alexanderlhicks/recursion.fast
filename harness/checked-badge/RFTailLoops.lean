@@ -75,4 +75,22 @@ def decodePhiTokens (b : ByteArray) (dict : Array Nat) (nl : Nat) :
       if left == 1 then decodePhiTokens b dict nl fuel (i + 1) 0 0 0 #[] (out.push row)
       else decodePhiTokens b dict nl fuel (i + 1) 0 0 (left - 1) row out
 
+/-- Scan a slot's candidate indices for a matching key. -/
+def findKey (keys positions : Array Nat) (key : Nat) : Nat → Nat → Option Nat
+  | _, 0 => none
+  | p, n + 1 =>
+    let i := positions.getD p 0
+    if decide (i < keys.size) && keys.getD i 0 == key then some i
+    else findKey keys positions key (p + 1) n
+
+/-- Find the first sorted key at or above the target within the given fuel. -/
+def lowerBound (keys : Array Nat) (target : Nat) : Nat → Nat → Nat → Nat
+  | 0, lo, _ => lo
+  | fuel + 1, lo, hi =>
+    if lo < hi then
+      let m := (lo + hi) / 2
+      if keys[m]! < target then lowerBound keys target fuel (m + 1) hi
+      else lowerBound keys target fuel lo m
+    else lo
+
 end RFTailLoop
