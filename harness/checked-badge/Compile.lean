@@ -345,6 +345,31 @@ def RFBadgeChecked.kSumStTail (T : Array Lvm.FE2) (s d : Nat) : Nat → UInt64 �
     RFBadgeChecked.kSumStTail T s d c (r ^^^ v.re.val) (i ^^^ v.im.val)
 "#
 
+private def val8Recipe : String := r#"
+@[specialize] def RFBadgeChecked.val8Hoisted (k : Lvm6.V.CTpl) (fa : Nat → Lvm.FE2)
+    (m b : List Lvm.FE2) (ka kb : Array (Array Lvm.FE2 × Nat))
+    (fcvR fwR hwR lwR : Nat → Lvm.FE2) : Lvm.FE2 :=
+  let T := Lvm6.V.twT b
+  let mt := m.take k.a
+  let bt := b.take k.bb
+  let btTail := bt.tail
+  let b0 := b.headD ⟨⟨0⟩, ⟨0⟩⟩
+  let b1 := Lvm.FE2.add ⟨⟨1⟩, ⟨0⟩⟩ b0
+  let xt := ka.getD k.a (#[], 0)
+  let yt := kb.getD k.bb (#[], 0)
+  let xlo : Nat → Lvm.FE2 := fun i => Lvm6.V.klF xt.1 xt.2 mt i
+  let ytl : Nat → Lvm.FE2 := fun c => Lvm6.V.klF yt.1 yt.2 btTail c
+  let ylo : Nat → Lvm.FE2 := fun w => Lvm6.V.mulE (if w % 2 = 1 then b0 else b1) (ytl (w / 2))
+  let yod : Nat → Lvm.FE2 := fun c => Lvm.FE2.add (ylo (2 * c + 1)) (Lvm.Typed.KT.mX (ylo (2 * c + 2)))
+  let hw0 : Nat → Lvm.FE2 := fun q => if q = 1 then b0 else b1
+  let lw0 : Nat → Lvm.FE2 := fun w => ytl (w / 2)
+  Lvm6.V.clsCombF2 k.n ((m.drop k.a).take k.L) ((b.drop k.bb).take k.L) (k.XH m) (k.YH b)
+    (Lvm6.V.rsumK8 k.t0 fa T xlo ytl yod ylo mt btTail (· % 2) hw0 lw0)
+    (Lvm6.V.rsumK8 k.t1 fa T xlo ytl yod ylo mt btTail (· % 2) hw0 lw0)
+    (Lvm6.V.rsumK8 k.t2 fa T xlo fcvR (fun c => Lvm.FE2.add (fwR (2 * c + 1)) (Lvm.Typed.KT.mX (fwR (2 * c + 2))))
+      fwR mt b.tail (· / 2048) hwR lwR)
+"#
+
 private def orderedDefs (order : Array Name) (names : NameSet)
     (loops : Array (Name × DefinitionVal)) : Array Name :=
   let replacements := loops.foldl (fun (table : Std.HashMap Name Name) (original, info) =>
@@ -411,7 +436,12 @@ private def halfLeafLoops (runtime : Std.HashMap Name ConstantInfo) (order : Arr
       (`Lvm6.Gsp.allRk, `RFBadgeChecked.allRkTail, `RFBadgeChecked.allRkTail_eq, allRkRecipe, [`Lvm6.Gsp.wF]),
       (`Lvm6.Gsp.anyRk, `RFBadgeChecked.anyRkTail, `RFBadgeChecked.anyRkTail_eq, anyRkRecipe, [`Lvm6.Gsp.wF]),
       (`Lvm6.Gsp.twinsTplH, `RFBadgeChecked.twinsTplTail, `RFBadgeChecked.twinsTplTail_eq, twinsTplRecipe,
-        [`Lvm.Loop.instDecidableEqOp, `Lvm.Loop.instDecidableEqAddr, `Lvm.Loop.instDecidableEqTy])]
+        [`Lvm.Loop.instDecidableEqOp, `Lvm.Loop.instDecidableEqAddr, `Lvm.Loop.instDecidableEqTy]),
+      (`Lvm6.V.CTpl.val8, `RFBadgeChecked.val8Hoisted, `RFBadgeChecked.val8Hoisted_eq, val8Recipe,
+        [`Lvm6.V.twT, `Lvm6.V.klF, `Lvm6.V.mulE, `Lvm.Typed.KT.mX, `Lvm6.V.clsCombF2,
+          `Lvm6.V.CTpl.XH, `Lvm6.V.CTpl.YH, `Lvm6.V.rsumK8, `Lvm.FE2.add,
+          `Lvm6.V.CTpl.a, `Lvm6.V.CTpl.bb, `Lvm6.V.CTpl.n, `Lvm6.V.CTpl.L,
+          `Lvm6.V.CTpl.t0, `Lvm6.V.CTpl.t1, `Lvm6.V.CTpl.t2])]
     let mut runtime := replacements.foldl (fun defs (_, info) => defs.insert info.name (.defnInfo info)) runtime
     let mut precompiled : NameSet := {}
     for (original, target, law, recipe, roots) in recipes do
