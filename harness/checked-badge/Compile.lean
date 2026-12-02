@@ -253,6 +253,24 @@ def RFBadgeChecked.twinsTplTail : List Lvm.Loop.Row → Bool
     | _ => RFBadgeChecked.twinsTplTail (r' :: rs)
 "#
 
+-- Preserve the early exit once the exponent is exhausted. Running Nat.brecOn instead would
+-- build its recursion table up to the original fuel before any of the squarings.
+private def powKRecipe : String := r#"
+def RFBadgeChecked.powKTail : Nat → Lvm.FK → Nat → Lvm.FK → Lvm.FK
+  | 0, _, _, acc => acc
+  | k + 1, b, e, acc =>
+    if e = 0 then acc else
+      RFBadgeChecked.powKTail k (Lvm.FK.sq b) (e / 2) (if e % 2 = 1 then Lvm.FK.mul acc b else acc)
+"#
+
+private def powE2Recipe : String := r#"
+def RFBadgeChecked.powE2Tail : Nat → Lvm.FE2 → Nat → Lvm.FE2 → Lvm.FE2
+  | 0, _, _, acc => acc
+  | k + 1, b, e, acc =>
+    if e = 0 then acc else
+      RFBadgeChecked.powE2Tail k (Lvm.FE2.sq b) (e / 2) (if e % 2 = 1 then Lvm.FE2.mul acc b else acc)
+"#
+
 private def orderedDefs (order : Array Name) (names : NameSet)
     (loops : Array (Name × DefinitionVal)) : Array Name :=
   let replacements := loops.foldl (fun (table : Std.HashMap Name Name) (original, info) =>
@@ -291,6 +309,10 @@ private def halfLeafLoops (runtime : Std.HashMap Name ConstantInfo) (order : Arr
       IO.println s!"Kernel checked the replacement for {original}"
       pure (original, replacement)
     let recipes : Array (Name × Name × Name × String × List Name) := #[
+      (`Lvm.FK.powGo, `RFBadgeChecked.powKTail, `RFBadgeChecked.powKTail_eq, powKRecipe,
+        [`Lvm.FK.sq, `Lvm.FK.mul]),
+      (`Lvm.FE2.powGo, `RFBadgeChecked.powE2Tail, `RFBadgeChecked.powE2Tail_eq, powE2Recipe,
+        [`Lvm.FE2.sq, `Lvm.FE2.mul]),
       (`Lvm6.Gsp.tplOkH, `RFBadgeChecked.tplOkTail, `RFBadgeChecked.tplOkTail_eq, tplOkRecipe,
         [`Lvm.Typed.Row.isCon, `Lvm.Loop.Row.writes, `Lvm6.Gsp.conOk, `Lvm6.Gsp.srcOkH]),
       (`Lvm6.V.stepK, `RFBadgeChecked.stepKOwned, `RFBadgeChecked.stepKOwned_eq, stepKRecipe,
