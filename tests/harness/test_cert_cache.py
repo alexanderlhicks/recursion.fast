@@ -6,6 +6,7 @@ toolchain, core only, no package tree). Checks:
     only for status `ok`, the `record_cache` and `entry_build` fields;
   * the entry caps (`[entry]`): a breach is the entry's REJECT, before the source rule;
     a source rule or a renderer past its timeout is the entry's REJECT, not an ERROR.
+  * an explicitly requested checked export is retained only after certification.
 
   python3 -I tests/harness/test_cert_cache.py [WORKDIR]
 """
@@ -43,7 +44,12 @@ stub = os.path.join(WORK, "stub")
 os.makedirs(os.path.join(stub, ".lake/build/bin"))
 for b in ("comparator", "lean4export"):
     p = os.path.join(stub, ".lake/build/bin", b)
-    open(p, "w").write("#!/bin/sh\necho Building Solution\nexit 0\n")
+    open(p, "w").write("#!/bin/sh\necho Building Solution\n"
+                      f'if [ "$#" -eq 2 ] && [ "${{RF_TEST_EXPORT_IO_ERROR:-}}" ]; then exit {os.EX_IOERR}; fi\n'
+                      'if [ "$#" -eq 2 ] && [ "${RF_TEST_EXPORT:-}" ]; then\n'
+                      '    bytes=$RF_TEST_EXPORT\n'
+                      '    if [ "$1" = config-nanoda.json ]; then bytes=${RF_TEST_NANODA_EXPORT:-$bytes}; fi\n'
+                      '    printf \'%s\' "$bytes" > "$2"\nfi\nexit 0\n')
     os.chmod(p, 0o755)
 os.environ.update(COMPARATOR_HOME=stub, COMPARATOR_LEAN4EXPORT=os.path.join(stub, ".lake/build/bin/lean4export"))
 
@@ -109,12 +115,13 @@ def msha(d):
     return ev.buildcache._sha(p) if d and os.path.isfile(p) else None
 
 
-def cert(name, src, seed=None, export=True, expect="manifest"):
+def cert(name, src, seed=None, export=True, expect="manifest", capture=False, nanoda=False):
     a = types.SimpleNamespace(org=CORE, season=os.path.join(CORE, "harness/season.toml"), work=os.path.join(WORK, f"w-{name}"),
-                              entry=entry(name, src), out=os.path.join(WORK, f"{name}.json"), nanoda=False,
+                              entry=entry(name, src), out=os.path.join(WORK, f"{name}.json"), nanoda=nanoda,
                               cert_mem="4G", nanoda_mem="4G", record_cache=seed, record_cache_key="rf-record-build-x-pr1" if seed else None,
                               record_manifest_sha256=msha(seed) if expect == "manifest" else expect,
-                              export_build=os.path.join(WORK, f"export-{name}") if export else None)
+                              export_build=os.path.join(WORK, f"export-{name}") if export else None,
+                              capture_checked_export=capture)
     ev.cert_job(a)
     return json.load(open(a.out)), a
 
@@ -145,6 +152,36 @@ check(r5["status"] == "ok" and r5["record_cache"]["restored"] == [] and "atteste
       f"a cache whose manifest is not the attested record's restores nothing: {r5.get('record_cache')}")
 r4, a4 = cert("noseed", SRC, export=False)
 check(r4["status"] == "ok" and "record_cache" not in r4 and "entry_build" not in r4, "without the flags: as before")
+
+r, a = cert("missing-checked-export", SRC, export=False, capture=True)
+check(r["status"] == "error" and "checked_export" not in r, "a successful comparator must write the requested export")
+os.environ["RF_TEST_EXPORT_IO_ERROR"] = "1"
+try:
+    r, a = cert("unwritable-checked-export", SRC, export=False, capture=True)
+finally:
+    del os.environ["RF_TEST_EXPORT_IO_ERROR"]
+check(r["status"] == "error" and not r["provisional_reasons"] and "checked_export" not in r,
+      "a capture write failure is an organiser error after kernel acceptance")
+os.environ["RF_TEST_EXPORT"] = "checked export bytes"
+try:
+    r, a = cert("checked-export", SRC, export=False, capture=True)
+finally:
+    del os.environ["RF_TEST_EXPORT"]
+captured = r.get("checked_export", {})
+expected = os.path.join(a.work, "checked-export", "lean.ndjson")
+check(r["status"] == "ok" and os.path.isfile(expected) and
+      captured == {"path": expected, "sha256": ev.file_sha256(expected)},
+      "a successful certificate records the captured file and its digest")
+
+os.environ.update(RF_TEST_EXPORT="checked export bytes", RF_TEST_NANODA_EXPORT="different bytes",
+                  COMPARATOR_NANODA=os.path.join(stub, ".lake/build/bin/comparator"))
+try:
+    r, a = cert("divergent-kernel-exports", SRC, export=False, capture=True, nanoda=True)
+finally:
+    del os.environ["RF_TEST_EXPORT"], os.environ["RF_TEST_NANODA_EXPORT"]
+check(r["status"] == "error" and "checked_export" not in r and
+      not os.path.exists(os.path.join(a.work, "checked-export")),
+      "different exports from successful kernel runs fail closed")
 
 # the entry caps: a junk file past lean_bytes is the entry's REJECT before the source rule runs
 small = os.path.join(WORK, "small.toml")

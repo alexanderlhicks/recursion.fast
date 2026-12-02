@@ -50,6 +50,9 @@ kernel's, which leaves the certificate unchecked):
   each kernel run's memory peak (`kernel_runs`, sampled while it runs).
   With `--export-build DIR` and status `ok`, the entry modules' build outputs and their manifest
   are written to DIR (`entry_build` in the result; the bot caches them if the result is a record).
+  With `--capture-checked-export` and status `ok`, keep the comparator's checked export in WORK
+  and record its SHA-256. Use the comparator from `harness/ci/build-kernels.sh --checked-export`
+  for this experiment.
 The benchmark job (`bench`; the organiser's evaluation machine): `harness/run-benchmark.py` with the badge,
 within `PART_S`; a part killed there is judged by its runner's last checkpoint (`part_timeout`).
 Verdict: ACCEPT (certificate ok, benchmark pass), PROVISIONAL (certificate provisional, benchmark
@@ -257,6 +260,7 @@ def cert_job(a):
     res = {"stage": "certificate", "kernels": [], "reasons": [], "provisional_reasons": [], "caps": caps,
            "season_sha256": hashlib.sha256(season_bytes).hexdigest(), "entry": entry_identity()}
     logs = {k: os.path.join(work, f"{k}.log") for k in ("render", "source-rule", "build", "gate", "badge", "manifest")}
+    capture = None
     try:
         # 0. the entry's size caps, before any organiser step reads it
         res["entry_size"] = entry_caps(entry, season["entry"])
@@ -321,6 +325,9 @@ def cert_job(a):
         env = dict(os.environ, COMPARATOR_LANDRUN=os.path.join(REPO, "scripts", "bwrap-landrun.sh"),
                    COMPARATOR_LEAN4EXPORT=export, RF_LANDRUN_MINIMAL="1",
                    RF_LANDRUN_RO=":".join(org.ro_roots(home, os.path.dirname(export))))
+        if getattr(a, "capture_checked_export", False):
+            capture = os.path.join(work, "checked-export")
+            os.mkdir(capture, mode=0o700)
 
         def kernel_run(kernel, mem):
             """One comparator run in its own memory-capped scope, within `kernel_s`: `lean`
@@ -337,11 +344,13 @@ def cert_job(a):
                 e["COMPARATOR_NANODA"] = os.environ["COMPARATOR_NANODA"]
                 e["RF_LANDRUN_RO"] += ":" + os.path.dirname(os.path.abspath(os.environ["COMPARATOR_NANODA"]))
             unit, log = f"rf-cmp-{kernel}-{os.getpid()}", os.path.join(work, f"comparator-{kernel}.log")
+            cmd = ["lake", "env", cmp_bin, f"config-{kernel}.json"]
+            if capture:
+                cmd.append(os.path.join(capture, f"{kernel}.ndjson"))
             t0 = time.monotonic()
             watch = PeakWatch(unit)     # the peak of a run that ends normally (its scope is then collected)
             try:
-                rc = sh(memcap(mem, unit) + ["lake", "env", cmp_bin, f"config-{kernel}.json"], cwd=tree, env=e, log=log,
-                        timeout=caps["kernel_s"])
+                rc = sh(memcap(mem, unit) + cmd, cwd=tree, env=e, log=log, timeout=caps["kernel_s"])
             except subprocess.TimeoutExpired:
                 rc = "timeout"
                 kill_unit(unit)
@@ -349,6 +358,8 @@ def cert_job(a):
                 seen = watch.stop()
             oom, peak = scope_oom(unit)
             peak = max(filter(None, (peak, seen)), default=None)
+            if capture and rc == os.EX_IOERR:
+                raise HarnessError(f"the {kernel} comparator accepted but could not write the checked export")
             out = open(log, errors="replace").read()
             outcome = "ok" if rc == 0 else "over budget" if oom else "timeout" if rc == "timeout" else "rejected"
             return {"outcome": outcome, "exit": rc, "seconds": round(time.monotonic() - t0, 1), "cap": mem,
@@ -390,6 +401,20 @@ def cert_job(a):
                 res["provisional_reasons"].append("nanoda rejected the certificate the Lean kernel accepted")
             else:      # over budget or timeout: no second check, the Lean kernel's verdict stands
                 res["second_kernel"] = f"nanoda: {nan['outcome']} ({budget(nan)}); checked by the Lean kernel only"
+        if capture and res["kernels"]:
+            paths = [os.path.join(capture, f"{kernel}.ndjson") for kernel in res["kernels"]]
+            try:
+                if any(os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) == 0 for path in paths):
+                    raise HarnessError("a successful comparator did not write its checked export "
+                                       "(use build-kernels.sh --checked-export)")
+                digests = [file_sha256(path) for path in paths]
+                if len(set(digests)) != 1:
+                    raise HarnessError("successful comparator runs checked different solution exports")
+                os.chmod(paths[0], 0o400)
+                for path in paths[1:]:
+                    os.unlink(path)
+            except OSError as e:
+                raise HarnessError(f"could not read the checked export: {e}") from e
         # the binding: the artifacts the kernel's exports were read from are the build's, unchanged
         arts = artifacts(tree)
         diff = sorted(k for k in set(arts) | set(built) if built.get(k) != arts.get(k))
@@ -439,6 +464,8 @@ def cert_job(a):
         res["badge_dir"] = badge
         res["badge_sha256"] = {"verify": file_sha256(os.path.join(badge, "verify"))}
         res["status"] = "provisional" if res["provisional_reasons"] else "ok"
+        if capture and res["status"] == "ok":
+            res["checked_export"] = {"path": paths[0], "sha256": digests[0]}
     except Reject as e:
         res["status"] = "reject"
         res["reasons"].append(str(e))
@@ -449,6 +476,8 @@ def cert_job(a):
         res["status"] = "error"
         res["reasons"].append(f"harness error: an organiser command did not finish within {e.timeout} s: "
                               f"{' '.join(map(str, e.cmd))[:200] if e.cmd else ''}")
+    if capture and "checked_export" not in res:
+        shutil.rmtree(capture)
     if a.export_build and res["status"] == "ok":        # no sandboxed process is alive any more
         try:
             res["entry_build"] = buildcache.export(tree, files, a.export_build, res["environment"]["core_commit"])
@@ -654,6 +683,8 @@ def main():
     ap.add_argument("--record-manifest-sha256", help="the attested record's entry_build.manifest_sha256: "
                     "a cache with another manifest is not restored")
     ap.add_argument("--export-build", help="with status ok, write the entry modules' build outputs here")
+    ap.add_argument("--capture-checked-export", action="store_true",
+                    help="with status ok, retain the comparator's checked solution export in --work")
     a = ap.parse_args()
     if not (a.entry and a.work):
         ap.error("--entry and --work are required")

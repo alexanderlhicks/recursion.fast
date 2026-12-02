@@ -1,0 +1,387 @@
+/-
+Experimental compiler for a solution export retained by `evaluate.py --capture-checked-export`.
+
+Verify its SHA-256 against the certificate receipt before invoking this tool. Run it in a fresh
+sandbox with the pinned Lean toolchain, pinned comparator and organizer artifacts on `LEAN_PATH`.
+The export is data. No entry source, compiled artifact or environment extension is loaded.
+The `field` option also loads the organizer's pinned CompPoly BF64 modules.
+The `--half-leaf` profile loads those modules and checks the loop replacements
+against the exported declarations before using them for native code generation.
+The emitted C links against the native organizer artifacts for the selected imports.
+-/
+import Lean
+import Comparator
+import Export.Parse
+import RFTailLowering
+
+open Lean
+
+namespace RFCheckedBadge
+
+private def submissionName : Name := `RecursionFast.Challenge.submission
+private def certificateName : Name := `RecursionFast.Challenge.certified
+private def badgeModule : Name := `RFBadgeChecked
+private def trustedImports (field halfLeaf : Bool) : Array Import := Id.run do
+  let basic := #[{ module := `RecursionFast.Badge }, { module := `RecursionFast.Library.WitnessSending }]
+  let imports := if field then
+    basic ++ #[{ module := `CompPoly.Fields.Binary.BF64.Ext3 }, { module := `CompPoly.Fields.Binary.BF64.Bytes }]
+    else basic
+  return if halfLeaf then imports.push { module := `RFTailLoops } else imports
+
+private def checkedField (constructor root : Expr) (index : Nat) (name : Name)
+    (reduce := false) : CoreM Expr := do
+  let some reduced := constructor.getAppArgs[index]?
+    | throwError "missing submission field {index}"
+  let env ← getEnv
+  let reduced ← if reduce then ofExceptKernelException (Kernel.whnf env {} reduced) else pure reduced
+  let field := Expr.proj `RecursionFast.Submission index root
+  let fieldType ← ofExceptKernelException (Kernel.check env {} field)
+  let type := mkApp3 (mkConst ``Eq [Level.succ Level.zero]) fieldType field reduced
+  let value := mkApp2 (mkConst ``Eq.refl [Level.succ Level.zero]) fieldType reduced
+  match env.toKernelEnv.addDeclCore 0 0 (.thmDecl { name, levelParams := [], type, value }) none with
+  | .ok _ => pure reduced
+  | .error e => throwError "projection check failed: {e.toMessageData {}}"
+
+-- Lean4export drops metadata and normalizes the non-dependent let hint. Compare pinned
+-- imports in that same representation, retaining declaration kinds and recursor shapes.
+private partial def exportExpr (e : Expr) : Expr :=
+  e.replace fun
+    | .mdata _ body => some (exportExpr body)
+    | e@(.letE _ type value body true) =>
+      some (exportExpr (e.updateLet! type value body false))
+    | _ => none
+
+private def canonical (info : ConstantInfo) : ConstantInfo :=
+  match info with
+  | .axiomInfo d => .axiomInfo { d with type := exportExpr d.type }
+  | .defnInfo d => .defnInfo { d with type := exportExpr d.type, value := exportExpr d.value }
+  | .thmInfo d => .thmInfo { d with type := exportExpr d.type, value := exportExpr d.value }
+  | .opaqueInfo d => .opaqueInfo { d with type := exportExpr d.type, value := exportExpr d.value }
+  | .quotInfo d => .quotInfo { d with type := exportExpr d.type }
+  | .inductInfo d => .inductInfo { d with type := exportExpr d.type }
+  | .ctorInfo d => .ctorInfo { d with type := exportExpr d.type }
+  | .recInfo d => .recInfo { d with
+      type := exportExpr d.type
+      rules := d.rules.map fun r => { r with rhs := exportExpr r.rhs } }
+
+-- The compiler treats the generated cases eliminators specially. Check the declaration against
+-- Lean's own constructor before restoring that tag. Other entrant extensions are absent.
+private def restoreCases (localDecls : Std.HashMap Name ConstantInfo) : CoreM Unit := do
+  for (name, info) in localDecls do
+    let .defnInfo actual := info | continue
+    let .str inductiveName "casesOn" := name | continue
+    let some (.inductInfo _) := localDecls[inductiveName]? | continue
+    match Lean.mkCasesOnImp (← getEnv).toKernelEnv inductiveName with
+    | .ok (.defnDecl generated) =>
+      unless actual.levelParams == generated.levelParams &&
+          exportExpr actual.type == exportExpr generated.type &&
+          exportExpr actual.value == exportExpr generated.value && actual.safety == generated.safety do
+        throwError "cases eliminator differs from Lean's generated definition: {name}"
+      modifyEnv (Lean.markAuxRecursor · name)
+    | _ => throwError "failed to reconstruct {name}"
+
+private def sparseShape (type : Expr) : MetaM (Name × Array Name) := do
+  Meta.forallTelescope type fun args result => do
+    let some major := result.getAppArgs.back? | throwError "sparse cases eliminator lacks a major premise"
+    let some discrPos := args.idxOf? major | throwError "sparse cases eliminator has an invalid major premise"
+    let some indName := (← Meta.inferType major).getAppFn.constName?
+      | throwError "sparse cases eliminator lacks an inductive type"
+    let alts := args[(discrPos + 1)...(args.size - 1)].toArray
+    let ctors ← alts.mapM fun alt => do
+      Meta.forallTelescope (← Meta.inferType alt) fun _ result => do
+        let some major := result.getAppArgs.back? | throwError "sparse alternative lacks an argument"
+        let some ctor := major.getAppFn.constName? | throwError "sparse alternative lacks a constructor"
+        pure ctor
+    pure (indName, ctors)
+
+-- A sparse eliminator computes by a primitive recursor in the kernel. Recover the compiler tag
+-- only if the organizer's constructor produces the same type and definition.
+private def restoreSparseCases (localDecls : Std.HashMap Name ConstantInfo) : CoreM Unit := do
+  for (name, info) in localDecls do
+    let .defnInfo actual := info | continue
+    let .str _ suffix := name | continue
+    unless suffix.startsWith "_sparseCasesOn_" do continue
+    let (indName, ctors) ← (sparseShape actual.type).run'
+    let generated ← withEnv (← getEnv) <| Meta.MetaM.run' do
+      let generated ← Meta.mkSparseCasesOn indName ctors
+      getConstInfoDefn generated
+    unless actual.levelParams == generated.levelParams &&
+        exportExpr actual.type == exportExpr generated.type &&
+        exportExpr actual.value == exportExpr generated.value && actual.safety == generated.safety do
+      throwError "sparse cases eliminator differs from Lean's generated definition: {name}"
+    modifyEnv (Lean.markSparseCasesOn · name)
+
+private partial def runtimeDefs (localDecls : Std.HashMap Name ConstantInfo)
+    (todo : List Name) (seen : NameSet := {}) (defs : NameSet := {}) : CoreM NameSet := do
+  match todo with
+  | [] => pure defs
+  | name :: remaining =>
+    if seen.contains name then
+      return ← runtimeDefs localDecls remaining seen defs
+    let seen := seen.insert name
+    let some (.defnInfo info) := localDecls[name]? | return ← runtimeDefs localDecls remaining seen defs
+    unless info.safety == .safe do throwError "unsupported safety of {name}"
+    if ← Compiler.LCNF.shouldGenerateCode name then
+      let decl ← Compiler.LCNF.CompilerM.run (Compiler.LCNF.toDecl name)
+      let found ← IO.mkRef ([] : List Name)
+      decl.value.forCodeM fun code => code.forM fun part => do
+        if let .let binding _ := part then
+          if let .const dep .. := binding.value then
+            found.modify fun names => dep :: names
+      runtimeDefs localDecls ((← found.get) ++ remaining) seen (defs.insert name)
+    else
+      runtimeDefs localDecls remaining seen defs
+
+private partial def declarationClosure (locals : Std.HashMap Name ConstantInfo)
+    (todo : List Name) (seen : NameSet := {}) : NameSet :=
+  match todo with
+  | [] => seen
+  | name :: rest =>
+    if seen.contains name then declarationClosure locals rest seen else
+    match locals[name]? with
+    | none => declarationClosure locals rest seen
+    | some decl =>
+      let deps := match decl with
+        | .inductInfo info => info.all ++ decl.getUsedConstantsAsSet.toList
+        | .recInfo info => info.rules.map (·.ctor) ++ decl.getUsedConstantsAsSet.toList
+        | _ => decl.getUsedConstantsAsSet.toList
+      declarationClosure locals (deps ++ rest) (seen.insert name)
+
+private def reconstruct (exported : Export.ExportedEnv) (locals : Std.HashMap Name ConstantInfo)
+    (needed : NameSet) : CoreM Unit := do
+  for name in exported.constOrder do
+    unless needed.contains name do continue
+    if (Compiler.isUnsafeRecName? name).isSome then
+      throwError "compiler-reserved declaration {name}"
+    let decl := locals[name]!
+    match decl with
+    | .defnInfo info =>
+      unless info.safety == .safe do throwError "unsupported definition {name}"
+      addDecl (.defnDecl info)
+    | .thmInfo info => addDecl (.thmDecl info)
+    | .inductInfo info =>
+      if !(← getEnv).contains name then
+        let types ← info.all.mapM fun indName => do
+          let ind := locals[indName]!.inductiveVal!
+          let ctors := ind.ctors.map fun ctr => { name := ctr, type := locals[ctr]!.type : Constructor }
+          pure { name := indName, type := ind.type, ctors }
+        addDecl (.inductDecl info.levelParams info.numParams types false)
+        Compiler.compile info.all.toArray
+    | .ctorInfo _ | .recInfo _ =>
+      let some generated := (← getEnv).find? name | throwError "missing generated declaration {name}"
+      unless canonical generated == canonical decl do throwError "generated declaration differs from export: {name}"
+    | _ => throwError "unsupported declaration {name}"
+
+private def approvePreludeLoop (runtime : Std.HashMap Name ConstantInfo)
+    (original target law : Name) : MetaM Unit := do
+  let some (.defnInfo info) := runtime[original]? | throwError "missing verifier definition {original}"
+  unless info.levelParams.isEmpty do throwError "unexpected universes in {original}"
+  let target := mkConst target
+  let type ← Meta.mkEq (mkConst original) target
+  let value ← Meta.mkEqRefl target
+  addDecl (.thmDecl { name := law, levelParams := [], type, value })
+  Compiler.CSimp.add law .global
+  IO.println s!"Kernel checked the replacement for {original}"
+
+-- This fixed organizer source lets Lean generate a native structural loop for guarded branches.
+-- The recipe resolves against reconstructed kernel definitions and supplies no entrant metadata.
+private def tplOkRecipe : String := r#"
+def RFBadgeChecked.tplOkTail (size nInK : Nat) :
+    List Lvm.Loop.Row → List (Option Nat) → List Lvm.Typed.CSrc → List Lvm.Typed.CSrc → Nat → Bool
+  | [], cr, sK, sE, _ => cr.isEmpty && sK.isEmpty && sE.isEmpty
+  | _ :: _, [], _, _, _ => false
+  | r :: rs, c :: cr, sK, sE, rC =>
+    let isC := Lvm.Typed.Row.isCon r
+    let okC := Lvm6.Gsp.conOk c isC rC
+    let rC' := if isC then rC + 1 else rC
+    match Lvm.Loop.Row.writes r, sK, sE with
+    | some .K, s :: sK', _ =>
+      okC && Lvm6.Gsp.srcOkH r size nInK s && RFBadgeChecked.tplOkTail size nInK rs cr sK' sE rC'
+    | some .E, _, s :: sE' =>
+      okC && Lvm6.Gsp.srcOkH r size nInK s && RFBadgeChecked.tplOkTail size nInK rs cr sK sE' rC'
+    | none, _, _ => okC && RFBadgeChecked.tplOkTail size nInK rs cr sK sE rC'
+    | _, _, _ => false
+"#
+
+-- Recreate the match in the organizer environment so it consumes the state directly.
+-- Name the checked subtraction instance because its entrant attribute is not replayed.
+private def stepKRecipe : String := r#"
+def RFBadgeChecked.stepKOwned (ks : Array Nat) (ix : Lvm6.V.SlotIx) (st : Lvm6.V.CS)
+    (q : Lvm6.V.Q4) : Lvm6.V.CS :=
+  let ok := st.ok && (decide (q.2.1 < 4) && decide (q.2.2.1 < 2 ^ 20))
+  let k := Lvm6.V.idxOf q.2.1 q.2.2.1 q.2.2.2
+  match Lvm6.V.findKs ks ix k with
+  | some i => ⟨ok, st.D.modify i (fun d => @Sub.sub Lvm.FE2 Lvm.FE2.instSub d q.1), st.side⟩
+  | none => ⟨ok, st.D, (q.1, k) :: st.side⟩
+"#
+
+private def tplOkLNRecipe : String := r#"
+def RFBadgeChecked.tplOkLNTail (dims : List Nat) (tK tE : Nat) : Nat → Nat → List Lvm.Loop.Row → Bool
+  | _, _, [] => true
+  | k, e, r :: rs =>
+    (Lvm6.Gsp.rowOkH k e dims tK tE r && Lvm6.Gsp.rowNoE3BH r) &&
+      RFBadgeChecked.tplOkLNTail dims tK tE (k + Lvm6.Gsp.wF .K r) (e + Lvm6.Gsp.wF .E r) rs
+"#
+
+private def allRkRecipe : String := r#"
+def RFBadgeChecked.allRkTail (f : Lvm.Loop.Row → Nat → Bool) : List Lvm.Loop.Row → Nat → Bool
+  | [], _ => true
+  | r :: rs, k => f r k && RFBadgeChecked.allRkTail f rs (k + Lvm6.Gsp.wF .K r)
+"#
+
+private def anyRkRecipe : String := r#"
+def RFBadgeChecked.anyRkTail (f : Lvm.Loop.Row → Nat → Bool) : List Lvm.Loop.Row → Nat → Bool
+  | [], _ => false
+  | r :: rs, k => f r k || RFBadgeChecked.anyRkTail f rs (k + Lvm6.Gsp.wF .K r)
+"#
+
+private def twinsTplRecipe : String := r#"
+def RFBadgeChecked.twinsTplTail : List Lvm.Loop.Row → Bool
+  | [] => true
+  | [r] =>
+    match r.op with
+    | .e2 _ _ => false
+    | _ => true
+  | r :: r' :: rs =>
+    match r.op with
+    | .e2 f false =>
+      letI : DecidableEq Lvm.Loop.Op := Lvm.Loop.instDecidableEqOp
+      letI : DecidableEq Lvm.Loop.Addr := Lvm.Loop.instDecidableEqAddr
+      letI : DecidableEq Lvm.Loop.Ty := Lvm.Loop.instDecidableEqTy
+      r'.op == .e2 f true && r'.args == r.args && r'.ty == r.ty && RFBadgeChecked.twinsTplTail rs
+    | .e2 _ true => false
+    | _ => RFBadgeChecked.twinsTplTail (r' :: rs)
+"#
+
+private def orderedDefs (order : Array Name) (names : NameSet)
+    (loops : Array (Name × DefinitionVal)) : Array Name :=
+  let replacements := loops.foldl (fun (table : Std.HashMap Name Name) (original, info) =>
+    table.insert original info.name) {}
+  order.foldl (fun defs name =>
+    let defs := if names.contains name then defs.push name else defs
+    if let some target := replacements[name]? then
+      if names.contains target then defs.push target else defs
+    else defs) (#[] : Array Name)
+
+private def compileBatches (defs : Array Name) : CoreM Unit := do
+  IO.println s!"Compiling {defs.size} definitions"
+  -- Export order places dependencies first. Keep each compiler pass over a bounded group.
+  for start in [0:defs.size:128] do
+    let batch := defs.extract start (start + 128)
+    let clock ← IO.monoMsNow
+    Compiler.compile batch
+    IO.println s!"Compiled {start + batch.size} of {defs.size} definitions in {((← IO.monoMsNow) - clock)} ms for this batch"
+
+private def halfLeafLoops (runtime : Std.HashMap Name ConstantInfo) (order : Array Name) :
+    CoreM (Array (Name × DefinitionVal) × NameSet) := do
+  Meta.MetaM.run' do
+    approvePreludeLoop runtime `Lvm6.LayData.ofHexGo ``RFTailLoop.decodeHex `RFBadgeChecked.decodeHex_eq
+    approvePreludeLoop runtime `Lvm6.V.hexGo ``RFTailLoop.decodePhiHex `RFBadgeChecked.decodePhiHex_eq
+    approvePreludeLoop runtime `Lvm6.V.phbGo ``RFTailLoop.decodePhiTokens `RFBadgeChecked.decodePhiTokens_eq
+    approvePreludeLoop runtime `Lvm6.V.foldRange ``RFTailLoop.foldRange `RFBadgeChecked.foldRange_eq
+    approvePreludeLoop runtime `Lvm.Typed.K.FL.bsRec ``RFTailLoop.findOwner `RFBadgeChecked.findOwner_eq
+    let loops := #[(`Lvm6.Node.Mb.rdGo, `RFBadgeChecked.rdGoTail, `RFBadgeChecked.rdGoTail_eq),
+      (`Lvm6.Node.Mb.capGo, `RFBadgeChecked.capGoTail, `RFBadgeChecked.capGoTail_eq),
+      (`Lvm6.Gsp.cntGo, `RFBadgeChecked.cntGoTail, `RFBadgeChecked.cntGoTail_eq),
+      (`Lvm6.Gsp.twGo, `RFBadgeChecked.twGoTail, `RFBadgeChecked.twGoTail_eq),
+      (`Lvm6.BF.pushAll, `RFBadgeChecked.pushAllTail, `RFBadgeChecked.pushAllTail_eq)]
+    let mut replacements ← loops.mapM fun (original, target, law) => do
+      unless runtime.contains original do throwError "missing verifier definition {original}"
+      let replacement ← RFTailLowering.registerListReplacement original target law
+      IO.println s!"Kernel checked the replacement for {original}"
+      pure (original, replacement)
+    let recipes : Array (Name × Name × Name × String × List Name) := #[
+      (`Lvm6.Gsp.tplOkH, `RFBadgeChecked.tplOkTail, `RFBadgeChecked.tplOkTail_eq, tplOkRecipe,
+        [`Lvm.Typed.Row.isCon, `Lvm.Loop.Row.writes, `Lvm6.Gsp.conOk, `Lvm6.Gsp.srcOkH]),
+      (`Lvm6.V.stepK, `RFBadgeChecked.stepKOwned, `RFBadgeChecked.stepKOwned_eq, stepKRecipe,
+        [`Lvm6.V.idxOf, `Lvm6.V.findKs, `Lvm.FE2.instSub, `Lvm6.V.CS.ok, `Lvm6.V.CS.D, `Lvm6.V.CS.side]),
+      (`Lvm6.Gsp.tplOkLN, `RFBadgeChecked.tplOkLNTail, `RFBadgeChecked.tplOkLNTail_eq, tplOkLNRecipe,
+        [`Lvm6.Gsp.rowOkH, `Lvm6.Gsp.rowNoE3BH, `Lvm6.Gsp.wF]),
+      (`Lvm6.Gsp.allRk, `RFBadgeChecked.allRkTail, `RFBadgeChecked.allRkTail_eq, allRkRecipe, [`Lvm6.Gsp.wF]),
+      (`Lvm6.Gsp.anyRk, `RFBadgeChecked.anyRkTail, `RFBadgeChecked.anyRkTail_eq, anyRkRecipe, [`Lvm6.Gsp.wF]),
+      (`Lvm6.Gsp.twinsTplH, `RFBadgeChecked.twinsTplTail, `RFBadgeChecked.twinsTplTail_eq, twinsTplRecipe,
+        [`Lvm.Loop.instDecidableEqOp, `Lvm.Loop.instDecidableEqAddr, `Lvm.Loop.instDecidableEqTy])]
+    let mut runtime := replacements.foldl (fun defs (_, info) => defs.insert info.name (.defnInfo info)) runtime
+    let mut precompiled : NameSet := {}
+    for (original, target, law, recipe, roots) in recipes do
+      unless runtime.contains original do throwError "missing verifier definition {original}"
+      -- Source elaboration compiles the recipe immediately and needs these native signatures.
+      let deps ← runtimeDefs runtime roots
+      let pending := (orderedDefs order deps replacements).filter fun name => !precompiled.contains name
+      compileBatches pending
+      let replacement ← RFTailLowering.registerRecipe recipe original target law
+      IO.println s!"Kernel checked the replacement for {original}"
+      precompiled := pending.foldl (·.insert ·) (precompiled.insert replacement.name)
+      runtime := runtime.insert replacement.name (.defnInfo replacement)
+      replacements := replacements.push (original, replacement)
+    pure (replacements, precompiled)
+
+private def compile (exported : Export.ExportedEnv) (trusted : Environment) (halfLeaf : Bool) : CoreM String := do
+  let differences := exported.constOrder.filter fun name =>
+    if let some pinned := trusted.find? name then
+      let actual := exported.constMap[name]!
+      pinned != actual && canonical pinned != canonical actual
+    else false
+  unless differences.isEmpty do
+    throwError "{differences.size} imported declarations differ from the checked export: {differences[:10].toArray}"
+  let locals := exported.constMap.filter fun name _ => (trusted.find? name).isNone
+  let some (.thmInfo _) := exported.constMap[certificateName]? | throwError "missing checked certificate"
+  let some (.defnInfo _) := locals[submissionName]? | throwError "missing checked submission"
+  -- The comparator already checked the certificate. Reconstruct the submission's dependency
+  -- closure through addDecl, which kernel-checks the terms and registers them for the compiler.
+  setEnv (trusted.setMainModule badgeModule)
+  let needed := declarationClosure locals [submissionName]
+  IO.println s!"Reconstructing {needed.toList.length} submission dependencies"
+  reconstruct exported locals needed
+  let root := mkConst submissionName
+  let constructor ← ofExceptKernelException (Kernel.whnf (← getEnv) {} root)
+  unless constructor.getAppFn.isConstOf `RecursionFast.Submission.mk do
+    throwError "the checked submission did not reduce to its constructor: {constructor.getAppFn}"
+  let v ← checkedField constructor root 0 `RFBadgeChecked.v_eq
+  -- A record update can leave qV as a projection of a second submission. Reduce that projection
+  -- so the compiler does not pull in the unused prover and extractor dependencies.
+  let qV ← checkedField constructor root 6 `RFBadgeChecked.qV_eq (reduce := true)
+  -- Submission.accF, which RFBadge.check uses after parsing, depends only on V and qV.
+  let fallback := mkConst `RecursionFast.WitnessSending.submission
+  let submit := mkAppN (mkConst `RecursionFast.Submission.mk) #[v, .proj `RecursionFast.Submission 1 fallback,
+    .proj `RecursionFast.Submission 2 fallback, .proj `RecursionFast.Submission 3 fallback,
+    .proj `RecursionFast.Submission 4 fallback, .proj `RecursionFast.Submission 5 fallback, qV,
+    .proj `RecursionFast.Submission 7 fallback]
+  let entryType ← mkArrow (mkApp (mkConst ``List [Level.zero]) (mkConst ``String))
+    (mkApp (mkConst ``IO) (mkConst ``UInt32))
+  let entry : DefinitionVal := {
+    name := `main, levelParams := [], type := entryType
+    value := mkApp (mkConst `RFBadge.main) submit, hints := .opaque, safety := .safe }
+  addDecl (.defnDecl entry)
+  let verifying := declarationClosure locals ((v.getUsedConstants ++ qV.getUsedConstants).toList)
+  let runtime := (locals.filter fun name _ => verifying.contains name).insert entry.name (.defnInfo entry)
+  restoreCases runtime
+  restoreSparseCases runtime
+  let (loops, precompiled) ← if halfLeaf then halfLeafLoops runtime exported.constOrder else pure (#[], {})
+  let runtime := loops.foldl (fun defs (_, info) => defs.insert info.name (.defnInfo info)) runtime
+  let names ← runtimeDefs runtime [entry.name]
+  let defs := (orderedDefs exported.constOrder names loops).filter fun name => !precompiled.contains name
+  compileBatches (defs.push entry.name)
+  let (reachable, _) ← Compiler.LCNF.collectUsedDecls #[`main]
+  IO.println s!"Emitting {reachable.size} reachable declarations of {(← Compiler.LCNF.getLocalImpureDecls).size}"
+  Compiler.LCNF.emitCForDecls badgeModule (reachable.map (·.name))
+
+end RFCheckedBadge
+
+unsafe def main (args : List String) : IO UInt32 := do
+  let usage := IO.userError "usage: Compile.lean CHECKED_EXPORT C_OUTPUT [field | --half-leaf]"
+  let input :: output :: other := args | throw usage
+  let halfLeaf := other == ["--half-leaf"]
+  unless other.isEmpty || other == ["field"] || halfLeaf do throw usage
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+  let trusted ← importModules (RFCheckedBadge.trustedImports (halfLeaf || other == ["field"]) halfLeaf)
+    {} (loadExts := true)
+  let handle ← IO.FS.Handle.mk input .read
+  let exported ← Export.parseStream (IO.FS.Stream.ofHandle handle)
+  IO.println s!"Read {exported.constMap.size} exported declarations"
+  let opts := ({} : Options).set `maxHeartbeats (0 : Nat) |>.set `maxRecDepth (16384 : Nat)
+  let (code, _) ← (RFCheckedBadge.compile exported trusted halfLeaf).toIO
+    { fileName := "<checked verifier>", fileMap := default, options := opts } { env := trusted }
+  IO.FS.writeFile output code
+  pure 0

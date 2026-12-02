@@ -1,0 +1,38 @@
+--- a/Main.lean
++++ b/Main.lean
+@@ -301,7 +301,7 @@
+   if let some error := result then
+     throw <| IO.userError error
+
+-def compareIt : M Unit := do
++def compareIt (exportPath : Option System.FilePath) : M UInt32 := do
+   let exportTargets := (← builtinTargets) ++ (← getTheoremNames) ++ (← getLegalAxioms)
+     ++ (← primitiveTargets) ++ (← getDefinitionNames)
+
+@@ -314,8 +314,14 @@
+   let solutionExport ← safeExport solutionModule exportTargets
+
+   verifyMatch challengeExport solutionExport
++  if let some path := exportPath then
++    try IO.FS.writeFile path solutionExport
++    catch e =>
++      IO.eprintln s!"Could not write the checked solution export: {e}"
++      return 74  -- EX_IOERR, after the kernels accepted
+
+   IO.println "Your solution is okay!"
++  return 0
+
+ structure Config where
+   challenge_module : String
+@@ -366,9 +372,9 @@
+
+ end Comparator
+
+-def main (args : List String) : IO Unit := do
++def main (args : List String) : IO UInt32 := do
+   let some (configPath : String) := args[0]?
+     | throw <| .userError "Expected config file path as first argument."
+   let content ← IO.FS.readFile configPath
+   let config ← IO.ofExcept <| Lean.FromJson.fromJson? <| ← IO.ofExcept <| Lean.Json.parse content
+-  Comparator.M.run Comparator.compareIt config
++  Comparator.M.run (Comparator.compareIt (args[1]?.map System.FilePath.mk)) config
